@@ -39,6 +39,8 @@ Frontend menggunakan xterm.js dan FitAddon melalui CDN. Backend menggunakan `nod
 
 Jika CDN tidak dapat dijangkau dari browser, library xterm.js tidak akan termuat. Jika mode `/root` gagal membuat shell, pastikan `bwrap` tersedia dan namespace PID/mount diizinkan oleh kernel/provider VPS.
 
+Backend memakai CommonJS tanpa langkah build. `index.js` menjadi composition root; konfigurasi, middleware autentikasi, utilitas filesystem, route per fitur, job service, terminal WebSocket, serta route dan tool Copilot dipisahkan ke modul `server/`. `copilot.js` menghubungkan layanan Copilot dengan aplikasi. Route menerima dependency yang diperlukan dari root sehingga batas antarfitur dan titik pengujian lebih jelas.
+
 ## Copilot
 
 Tab Copilot dan tombol robot di editor menggunakan GitHub Copilot SDK. Login dilakukan dari tab Copilot melalui alur OAuth device-code: buka halaman GitHub yang ditampilkan dan masukkan kode verifikasi. Login disimpan pada home Copilot khusus panel di `~/.vpsacc-copilot`; login CLI terpisah di `~/.copilot` tidak otomatis digunakan. Jika VPS tidak menyediakan system keychain, panel meminta persetujuan sebelum menyimpan token tanpa enkripsi di `config.json`; folder home panel dibatasi ke permission `0700`. Pemakaian menggunakan kuota dan hak akses akun Copilot yang ditautkan, termasuk batas akun Free bila digunakan.
