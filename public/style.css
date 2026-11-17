@@ -420,9 +420,18 @@ html:not(.fr) .ms { visibility: hidden; }
 .copilot-send:disabled, .editor-copilot-send:disabled { opacity: .4; cursor: default; }
 .copilot-policy { grid-column: 1 / -1; color: var(--sub); font-size: 9px; line-height: 1.35; }
 .copilot-prompt { display: block; width: 100%; min-height: 100px; resize: vertical; margin-top: 10px; padding: 11px; border: 0; border-radius: 12px; outline: 0; color: var(--text); background: var(--card); font-family: inherit; font-size: 13px; line-height: 1.45; }
+.copilot-settings-form { display: flex; flex-direction: column; gap: 14px; padding: 8px 18px 18px; }
+.copilot-settings-hint { color: var(--sub); font-size: 12px; line-height: 1.45; }
+.copilot-setting-field { display: flex; flex-direction: column; gap: 7px; color: var(--text); font-size: 13px; font-weight: 650; }
+.copilot-setting-select, .copilot-setting-instructions { width: 100%; border: 0; border-radius: 11px; outline: 0; background: var(--fill); color: var(--text); font-family: inherit; font-size: 13px; line-height: 1.45; }
+.copilot-setting-select { min-height: 44px; padding: 0 11px; }
+.copilot-setting-instructions { min-height: 150px; resize: vertical; padding: 10px 11px; font-family: var(--mono); font-size: 12px; font-weight: 400; }
+.copilot-settings-save { align-self: stretch; max-width: none; height: 48px; margin: 0; border-radius: 13px; font-size: 14px; }
 .editor-copilot { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); border-top: .5px solid var(--sep); background: var(--bg); }
+.editor-copilot-mode { grid-column: 1 / -1; width: 100%; min-height: 36px; padding: 0 10px; border: 0; border-radius: 9px; outline: 0; background: var(--card); color: var(--text); font: inherit; font-size: 12px; }
 .editor-copilot-input { min-width: 0; min-height: 44px; max-height: 120px; resize: vertical; padding: 9px 11px; border: 0; border-radius: 11px; outline: 0; background: var(--card); color: var(--text); font-family: inherit; font-size: 13px; line-height: 1.4; }
 .editor-copilot-status { grid-column: 1 / -1; color: var(--sub); font-size: 10px; }
+.CodeMirror .copilot-edit-highlight { background: color-mix(in srgb, var(--tint) 24%, transparent); }
 @media (max-width: 680px) {
   .copilot-sidebar { width: 100%; border-right: 0; }
   .copilot-sidebar.closed { display: none; }

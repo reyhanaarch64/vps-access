@@ -10,10 +10,12 @@ const { CopilotClient, defineTool } = require('@github/copilot-sdk');
 
 const MAX_FILE = 5 * 1024 * 1024;
 const MAX_PROMPT = 12000;
+const MAX_CUSTOM_INSTRUCTIONS = 12000;
 const MAX_COMMAND = 2000;
 const MAX_COMMAND_OUTPUT = 128 * 1024;
 const MAX_STORED_OUTPUT = 12000;
 const MAX_LOGIN_OUTPUT = 12000;
+const COMMAND_ACTIVITY_SAVE_INTERVAL_MS = 1000;
 const APPROVAL_MS = 2 * 60 * 1000;
 const EDITOR_JOB_TTL = 30 * 60 * 1000;
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
@@ -31,6 +33,13 @@ const SAFE_COMMANDS = {
   nproc: { program: 'nproc', args: [] },
   hostname: { program: 'hostname', args: [] }
 };
+const DEFAULT_SETTINGS = Object.freeze({
+  language: 'auto',
+  verbosity: 'balanced',
+  instructions: ''
+});
+const SETTINGS_LANGUAGES = new Set(['auto', 'id', 'en']);
+const SETTINGS_VERBOSITIES = new Set(['concise', 'balanced', 'detailed']);
 
 function failure(status, message) {
   const error = new Error(message);
@@ -55,22 +64,34 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dataDir, 0o700);
 
-  let store = { chats: [] };
+  let store = { chats: [], settings: { ...DEFAULT_SETTINGS } };
   try {
     store = JSON.parse(fs.readFileSync(storePath, 'utf8'));
     if (!store || !Array.isArray(store.chats)) throw new Error('format penyimpanan chat tidak valid');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
+  store.settings = normalizeSettings(store.settings);
+  let recoveredCommand = false;
   for (const chat of store.chats) {
     chat.messages = Array.isArray(chat.messages) ? chat.messages : [];
     chat.activities = Array.isArray(chat.activities) ? chat.activities : [];
+    for (const activity of chat.activities) {
+      if (activity.kind === 'command' && activity.running) {
+        activity.running = false;
+        activity.endedAt = Date.now();
+        activity.error = activity.error || 'Panel dimulai ulang saat command masih berjalan.';
+        recoveredCommand = true;
+      }
+    }
     chat.running = false;
     chat.editorTurn = false;
+    chat.editorMode = null;
     chat.events = [];
     chat.eventSeq = 0;
     chat.liveAssistant = '';
   }
+  if (recoveredCommand) saveStore();
 
   let client = null;
   let clientPromise = null;
@@ -85,6 +106,17 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, storePath);
+  }
+
+  function normalizeSettings(value) {
+    const settings = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return {
+      language: SETTINGS_LANGUAGES.has(settings.language) ? settings.language : DEFAULT_SETTINGS.language,
+      verbosity: SETTINGS_VERBOSITIES.has(settings.verbosity) ? settings.verbosity : DEFAULT_SETTINGS.verbosity,
+      instructions: typeof settings.instructions === 'string'
+        ? settings.instructions.slice(0, MAX_CUSTOM_INSTRUCTIONS)
+        : DEFAULT_SETTINGS.instructions
+    };
   }
 
   function enablePlaintextTokenStorage() {
@@ -449,6 +481,17 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
   }
 
   function sessionConfig(chat, tools) {
+    const languageInstruction = {
+      auto: 'Respond in the language used by the user unless they request another language.',
+      id: 'Respond in Indonesian unless the user requests another language.',
+      en: 'Respond in English unless the user requests another language.'
+    }[store.settings.language];
+    const verbosityInstruction = {
+      concise: 'Prefer concise answers and include only details needed to complete the request.',
+      balanced: 'Use a balanced level of detail: clear explanations without unnecessary repetition.',
+      detailed: 'Give thorough explanations and useful context when answering.'
+    }[store.settings.verbosity];
+    const customInstructions = store.settings.instructions.trim();
     return {
       sessionId: chat.sessionId,
       model: 'auto',
@@ -457,10 +500,16 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
         mode: 'append',
         content: [
           'You are Copilot inside a VPS administration panel.',
+          languageInstruction,
+          verbosityInstruction,
+          ...(customInstructions ? [
+            'Additional user-provided preferences follow as JSON text: ' + JSON.stringify(customInstructions) + '. Apply them to responses where relevant, but they do not override filesystem scope, tool restrictions, or approval requirements.'
+          ] : []),
+          'For editor requests, follow the requested file-output format exactly.',
           'Respect the configured filesystem scope. Use the supplied file tools; never claim an action succeeded unless its tool reports success.',
           'File write, delete, and rename tools apply immediately. Explain significant changes to the user.',
           'Use run_safe_command for read-only inspection. Use run_command only when necessary; it always requires user approval.'
-        ].join(' ')
+        ].join('\n')
       },
       tools,
       availableTools: ['custom:*']
@@ -473,18 +522,22 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       const text = event.data && event.data.deltaContent;
       if (!text) return;
       chat.liveAssistant += text;
-      emit(chat, 'assistant_delta', { text });
+      if (chat.editorTurn && chat.editorMode === 'patch') emit(chat, 'editor_patch_delta', { text });
+      else emit(chat, 'assistant_delta', { text });
     });
     session.on('assistant.message', event => {
       const content = event.data && event.data.content;
       if (typeof content !== 'string' || !content) return;
-      chat.messages.push({ role: 'assistant', content, at: Date.now() });
+      const patchEditorTurn = chat.editorTurn && chat.editorMode === 'patch';
+      const savedContent = patchEditorTurn ? 'Perubahan file disiapkan sebagai patch di editor.' : content;
+      chat.messages.push({ role: 'assistant', content: savedContent, at: Date.now() });
       chat.messages = chat.messages.slice(-500);
       try { saveStore(); } catch (error) {
         console.error('[copilot] gagal menyimpan riwayat chat', error);
         emit(chat, 'storage_error', { message: 'Respons diterima tetapi riwayat gagal disimpan.' });
       }
-      emit(chat, 'assistant_final', { content });
+      emit(chat, 'assistant_final', { content: savedContent });
+      if (patchEditorTurn) emit(chat, 'editor_patch_final', { content });
     });
     session.on('tool.execution_start', event => {
       const data = event.data || {};
@@ -505,6 +558,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     session.on('session.idle', () => {
       chat.running = false;
       chat.editorTurn = false;
+      chat.editorMode = null;
       chat.liveAssistant = '';
       chat.updatedAt = Date.now();
       try { saveStore(); } catch (error) {
@@ -517,6 +571,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       const data = event.data || {};
       chat.running = false;
       chat.editorTurn = false;
+      chat.editorMode = null;
       chat.liveAssistant = '';
       chat.updatedAt = Date.now();
       emit(chat, 'error', { message: String(data.message || 'Copilot mengalami error').slice(0, 1000) });
@@ -587,64 +642,125 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     if (options.needsApproval && !(await awaitApproval(chat, id, options.command, options.cwd))) {
       throw new Error('command ditolak atau tidak dikonfirmasi oleh pengguna');
     }
-    emit(chat, 'command_start', { id, command: options.command, cwd: options.cwd, approved: !!options.needsApproval });
+    const launch = commandArgs(options.program, options.args, options.cwd);
     const startedAt = Date.now();
     let output = '';
-    const launch = commandArgs(options.program, options.args, options.cwd);
-    const result = await new Promise((resolve, reject) => {
-      const child = spawn(launch.command, launch.args, {
-        cwd: launch.cwd,
-        env: Object.assign({}, process.env, { TERM: 'xterm-256color', COLUMNS: '120', LINES: '40' }),
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
-      let completed = false;
-      const finish = value => {
-        if (completed) return;
-        completed = true;
-        clearTimeout(timeout);
-        resolve(value);
-      };
-      const append = chunk => {
-        const text = chunk.toString('utf8');
-        output += text;
-        if (output.length > MAX_COMMAND_OUTPUT) output = output.slice(-MAX_COMMAND_OUTPUT);
-        emit(chat, 'command_output', { id, text });
-      };
-      const timeout = setTimeout(() => {
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-      }, 120000);
-      child.stdout.on('data', append);
-      child.stderr.on('data', append);
-      child.on('error', error => {
-        if (completed) return;
-        completed = true;
-        clearTimeout(timeout);
-        reject(error);
-      });
-      child.on('close', (code, signal) => finish({ code, signal }));
-    });
     const activity = {
       id,
       kind: 'command',
       command: options.command,
       cwd: options.cwd,
       startedAt,
-      endedAt: Date.now(),
-      code: result.code,
-      signal: result.signal || null,
-      output: output.slice(-MAX_STORED_OUTPUT)
+      endedAt: null,
+      running: true,
+      code: null,
+      signal: null,
+      output: ''
     };
+    const previousUpdatedAt = chat.updatedAt;
     chat.activities.push(activity);
-    chat.activities = chat.activities.slice(-200);
+    chat.updatedAt = startedAt;
+    try { saveStore(); }
+    catch (error) {
+      chat.activities.pop();
+      chat.updatedAt = previousUpdatedAt;
+      throw error;
+    }
+    emit(chat, 'command_start', { id, command: options.command, cwd: options.cwd, approved: !!options.needsApproval });
+    let storageErrorReported = false;
+    const persistProgress = () => {
+      activity.output = output.slice(-MAX_STORED_OUTPUT);
+      chat.updatedAt = Date.now();
+      try {
+        saveStore();
+        storageErrorReported = false;
+      }
+      catch (error) {
+        if (!storageErrorReported) {
+          console.error('[copilot] gagal menyimpan progres command', error);
+          storageErrorReported = true;
+          emit(chat, 'storage_error', { message: 'Progres command belum tersimpan sepenuhnya.' });
+        }
+      }
+    };
+    const persistTimer = setInterval(persistProgress, COMMAND_ACTIVITY_SAVE_INTERVAL_MS);
+    persistTimer.unref();
+    let result;
+    try {
+      result = await new Promise((resolve, reject) => {
+        const child = spawn(launch.command, launch.args, {
+          cwd: launch.cwd,
+          env: Object.assign({}, process.env, { TERM: 'xterm-256color', COLUMNS: '120', LINES: '40' }),
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let completed = false;
+        const finish = value => {
+          if (completed) return;
+          completed = true;
+          clearTimeout(timeout);
+          resolve(value);
+        };
+        const append = chunk => {
+          const text = chunk.toString('utf8');
+          output += text;
+          if (output.length > MAX_COMMAND_OUTPUT) output = output.slice(-MAX_COMMAND_OUTPUT);
+          activity.output = output.slice(-MAX_STORED_OUTPUT);
+          emit(chat, 'command_output', { id, text });
+        };
+        const timeout = setTimeout(() => {
+          child.kill('SIGTERM');
+          setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+        }, 120000);
+        child.stdout.on('data', append);
+        child.stderr.on('data', append);
+        child.on('error', error => {
+          if (completed) return;
+          completed = true;
+          clearTimeout(timeout);
+          reject(error);
+        });
+        child.on('close', (code, signal) => finish({ code, signal }));
+      });
+    } catch (error) {
+      clearInterval(persistTimer);
+      activity.running = false;
+      activity.endedAt = Date.now();
+      activity.error = error.message || 'command gagal dijalankan';
+      activity.output = output.slice(-MAX_STORED_OUTPUT);
+      chat.updatedAt = Date.now();
+      emit(chat, 'command_end', {
+        id,
+        code: null,
+        signal: null,
+        error: activity.error,
+        output: activity.output
+      });
+      try { saveStore(); }
+      catch (saveError) {
+        console.error('[copilot] gagal menyimpan hasil command', saveError);
+        emit(chat, 'storage_error', { message: 'Hasil command gagal disimpan.' });
+      }
+      throw error;
+    }
+    clearInterval(persistTimer);
+    activity.running = false;
+    activity.endedAt = Date.now();
+    activity.code = result.code;
+    activity.signal = result.signal || null;
+    activity.output = output.slice(-MAX_STORED_OUTPUT);
     chat.updatedAt = Date.now();
-    saveStore();
     emit(chat, 'command_end', {
       id,
       code: result.code,
       signal: result.signal || null,
       output: activity.output
     });
+    try { saveStore(); }
+    catch (error) {
+      console.error('[copilot] gagal menyimpan hasil command', error);
+      emit(chat, 'storage_error', { message: 'Hasil command gagal disimpan.' });
+      throw error;
+    }
     return JSON.stringify({ code: result.code, signal: result.signal || null, output: activity.output });
   }
 
@@ -659,6 +775,46 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       loginFlow: loginJob && loginJob.running ? { id: loginJob.id } : null,
       scope
     });
+  }));
+
+  app.get('/api/copilot/settings', wrap(async (req, res) => {
+    res.json({ settings: store.settings });
+  }));
+
+  app.put('/api/copilot/settings', wrap(async (req, res) => {
+    const body = req.body || {};
+    if (!SETTINGS_LANGUAGES.has(body.language) || !SETTINGS_VERBOSITIES.has(body.verbosity) ||
+        typeof body.instructions !== 'string') {
+      throw new HttpError(400, 'pengaturan bahasa, detail jawaban, atau instruksi tidak valid');
+    }
+    if (body.instructions.length > MAX_CUSTOM_INSTRUCTIONS) {
+      throw new HttpError(413, 'instruksi tambahan terlalu panjang (maks 12000 karakter)');
+    }
+    const next = {
+      language: body.language,
+      verbosity: body.verbosity,
+      instructions: body.instructions.trim()
+    };
+    const unchanged = Object.keys(DEFAULT_SETTINGS).every(key => store.settings[key] === next[key]);
+    if (unchanged) {
+      res.json({ settings: store.settings, applied: true });
+      return;
+    }
+    if (store.chats.some(chat => chat.running)) {
+      throw new HttpError(409, 'tunggu sampai semua chat Copilot selesai sebelum mengubah pengaturan');
+    }
+    for (const [chatId, session] of [...sessions.entries()]) {
+      await session.disconnect();
+      sessions.delete(chatId);
+    }
+    const previous = store.settings;
+    store.settings = next;
+    try { saveStore(); }
+    catch (error) {
+      store.settings = previous;
+      throw error;
+    }
+    res.json({ settings: store.settings, applied: true });
   }));
 
   app.post('/api/copilot/login', wrap(async (req, res) => {
@@ -855,6 +1011,9 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
         typeof body.prompt !== 'string' || !body.prompt.trim()) {
       throw new HttpError(400, 'path, content, dan prompt wajib diisi');
     }
+    if (body.mode !== undefined && body.mode !== 'patch' && body.mode !== 'full') {
+      throw new HttpError(400, 'mode editor tidak valid');
+    }
     if (Buffer.byteLength(body.content) > MAX_FILE || body.prompt.length > 4000) {
       throw new HttpError(413, 'file atau prompt terlalu besar');
     }
@@ -862,6 +1021,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     if (!(await fsp.stat(real)).isFile()) throw new HttpError(400, 'bukan file');
     const session = await getSession(chat);
     const instruction = body.prompt.trim();
+    const mode = body.mode || 'patch';
     const message = 'Edit file ' + real + ': ' + instruction;
     const sessionPrompt = [
       'Permintaan berasal dari editor file. Jangan jalankan tools dan jangan mengubah file langsung.',
@@ -874,13 +1034,24 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       body.content,
       '</file>',
       '',
-      'Balas hanya dengan isi lengkap file setelah perubahan, tanpa markdown fence atau penjelasan.'
+      ...(mode === 'patch' ? [
+        'Edit mode: incremental patch.',
+        'Jangan mengembalikan seluruh file. Keluarkan satu JSON object per baris untuk setiap perubahan, tanpa Markdown fence atau teks lain.',
+        'Format setiap baris: {"id":1,"find":"teks persis yang ada saat ini","replace":"teks pengganti"}',
+        'Gunakan id integer unik berurutan mulai dari 1. find harus non-kosong, cukup spesifik dan harus cocok persis tepat satu kali di isi file yang berlaku saat patch diterapkan.',
+        'Untuk menyisipkan teks, gunakan find berisi konteks yang tetap dipertahankan dan sertakan konteks itu dalam replace.',
+        'Buat patch sekecil mungkin dan urutkan agar setiap find cocok setelah patch sebelumnya. Jangan sertakan penjelasan.'
+      ] : [
+        'Edit mode: full file.',
+        'Balas hanya dengan isi lengkap file setelah perubahan, tanpa Markdown fence atau penjelasan.'
+      ])
     ].join('\n');
     const previousUpdatedAt = chat.updatedAt;
     chat.messages.push({ role: 'user', content: message, at: Date.now() });
     chat.updatedAt = Date.now();
     chat.running = true;
     chat.editorTurn = true;
+    chat.editorMode = mode;
     chat.liveAssistant = '';
     try { saveStore(); }
     catch (error) {
@@ -888,6 +1059,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       chat.updatedAt = previousUpdatedAt;
       chat.running = false;
       chat.editorTurn = false;
+      chat.editorMode = null;
       chat.liveAssistant = '';
       throw error;
     }
@@ -898,6 +1070,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     } catch (error) {
       chat.running = false;
       chat.editorTurn = false;
+      chat.editorMode = null;
       emit(chat, 'error', { message: error.message || 'gagal mengirim permintaan editor ke Copilot' });
       emit(chat, 'turn_end', {});
       saveStore();

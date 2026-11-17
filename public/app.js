@@ -990,6 +990,14 @@ async function openEditor(name, copilotChatId) {
   const wrap = h('div', 'cmwrap');
   const preview = isMd ? h('div', 'md-preview hidden') : null;
   const editorCopilot = h('div', 'editor-copilot hidden');
+  const editorMode = h('select', 'editor-copilot-mode');
+  editorMode.setAttribute('aria-label', 'Mode edit Copilot');
+  [['patch', 'Patch per blok (default)'], ['full', 'Tulis ulang kode penuh']].forEach(([value, label]) => {
+    const option = h('option');
+    option.value = value;
+    option.textContent = label;
+    editorMode.append(option);
+  });
   const editorPrompt = h('textarea', 'editor-copilot-input');
   editorPrompt.rows = 2;
   editorPrompt.placeholder = 'Jelaskan perubahan yang diinginkan…';
@@ -1000,7 +1008,7 @@ async function openEditor(name, copilotChatId) {
   editorSend.setAttribute('aria-label', 'Kirim');
   editorSend.append(h('span', 'ms', 'send'));
   const editorCopilotStatus = h('span', 'editor-copilot-status');
-  editorCopilot.append(editorPrompt, editorSend, editorCopilotStatus);
+  editorCopilot.append(editorMode, editorPrompt, editorSend, editorCopilotStatus);
   const keys = h('div', 'keys');
   if (preview) pg.append(head, find, wrap, preview, editorCopilot, keys);
   else pg.append(head, find, wrap, editorCopilot, keys);
@@ -1020,6 +1028,26 @@ async function openEditor(name, copilotChatId) {
     ed = {
       get: () => cm.getValue(), focus: () => cm.focus(), insert: t => cm.replaceSelection(t, 'end'),
       set: t => cm.setValue(t), append: t => cm.replaceRange(t, cm.posFromIndex(cm.getValue().length)),
+      replaceExact: (search, replacement) => {
+        const source = cm.getValue();
+        const first = source.indexOf(search);
+        if (first < 0 || source.indexOf(search, first + 1) >= 0) {
+          throw new Error(first < 0 ? 'Patch dilewati: teks acuan tidak ditemukan.' : 'Patch dilewati: teks acuan tidak unik.');
+        }
+        const from = cm.posFromIndex(first);
+        const to = cm.posFromIndex(first + search.length);
+        cm.operation(() => {
+          cm.replaceRange(replacement, from, to, '+copilot');
+          const end = cm.posFromIndex(first + replacement.length);
+          cm.setCursor(end);
+          cm.scrollIntoView({ from, to: end }, 90);
+          if (replacement.length) {
+            const mark = cm.markText(from, end, { className: 'copilot-edit-highlight' });
+            setTimeout(() => mark.clear(), 1800);
+          }
+        });
+        return true;
+      },
       clear: () => cm.setValue(''),
       undo: () => cm.undo(), redo: () => cm.redo(), left: () => cm.execCommand('goCharLeft'), right: () => cm.execCommand('goCharRight'),
       tab: () => (cm.somethingSelected() ? cm.indentSelection('add') : cm.execCommand('insertSoftTab')),
@@ -1053,6 +1081,18 @@ async function openEditor(name, copilotChatId) {
       insert: t => { ta.setRangeText(t, ta.selectionStart, ta.selectionEnd, 'end'); ta.dispatchEvent(new Event('input')); },
       set: t => { ta.value = t; ta.dispatchEvent(new Event('input')); },
       append: t => { ta.setRangeText(t, ta.value.length, ta.value.length, 'end'); ta.dispatchEvent(new Event('input')); },
+      replaceExact: (search, replacement) => {
+        const first = ta.value.indexOf(search);
+        if (first < 0 || ta.value.indexOf(search, first + 1) >= 0) {
+          throw new Error(first < 0 ? 'Patch dilewati: teks acuan tidak ditemukan.' : 'Patch dilewati: teks acuan tidak unik.');
+        }
+        ta.setRangeText(replacement, first, first + search.length, 'end');
+        ta.dispatchEvent(new Event('input'));
+        const line = ta.value.slice(0, first + replacement.length).split('\n').length - 1;
+        const lineHeight = Number.parseFloat(getComputedStyle(ta).lineHeight) || 20;
+        ta.scrollTop = Math.max(0, line * lineHeight - ta.clientHeight / 3);
+        return true;
+      },
       clear: () => { ta.value = ''; ta.dispatchEvent(new Event('input')); },
       undo: () => document.execCommand('undo'), redo: () => document.execCommand('redo'),
       left: () => { ta.selectionStart = ta.selectionEnd = Math.max(0, ta.selectionStart - 1); },
@@ -1158,6 +1198,7 @@ async function openEditor(name, copilotChatId) {
   let editorChatId = copilotChatId || null;
   const updateEditorCopilot = () => {
     editorPrompt.disabled = editorCopilotActive;
+    editorMode.disabled = editorCopilotActive;
     editorSend.disabled = editorCopilotActive || !editorPrompt.value.trim();
     bCopilot.title = editorCopilotActive ? 'Copilot sedang bekerja' : 'Edit dengan Copilot';
   };
@@ -1165,6 +1206,7 @@ async function openEditor(name, copilotChatId) {
   const sendEditorCopilot = async () => {
     const prompt = editorPrompt.value.trim();
     if (!prompt || editorCopilotActive) return;
+    const mode = editorMode.value;
     editorCopilotActive = true;
     editorCopilotStatus.textContent = 'Menghubungkan ke chat…';
     updateEditorCopilot();
@@ -1173,30 +1215,82 @@ async function openEditor(name, copilotChatId) {
         const chat = await api('POST', '/copilot/chats/for-directory', { path: fp });
         editorChatId = chat.id;
       }
+      setActiveCopilotChat(editorChatId);
       const started = await api('POST', '/copilot/chats/' + encodeURIComponent(editorChatId) + '/editor', {
-        path: fp, content: ed.get(), prompt
+        path: fp, content: ed.get(), prompt, mode
       });
       editorPrompt.value = '';
       updateEditorCopilot();
       editorCopilotStatus.textContent = 'Copilot sedang mengetik…';
       let after = started.after || 0;
       let began = false;
+      let patchCount = 0;
+      let patchBuffer = '';
+      let patchStream = '';
+      const appliedPatchIds = new Set();
       let finished = false;
       let editorFailed = false;
+      const applyPatchLine = line => {
+        const source = line.trim();
+        if (!source) return;
+        try {
+          const patch = JSON.parse(source);
+          if (!patch || !Number.isSafeInteger(patch.id) || patch.id < 1 ||
+              typeof patch.find !== 'string' || !patch.find ||
+              typeof patch.replace !== 'string') {
+            throw new Error('Format patch Copilot tidak valid.');
+          }
+          if (appliedPatchIds.has(patch.id)) return;
+          ed.replaceExact(patch.find, patch.replace);
+          appliedPatchIds.add(patch.id);
+          patchCount++;
+          began = true;
+          upd();
+          editorCopilotStatus.textContent = 'Menerapkan patch ' + patchCount + '…';
+        } catch (e) {
+          editorFailed = true;
+          toast(e.message || 'Patch Copilot gagal diterapkan', 'err');
+        }
+      };
+      const consumePatchText = (text, flush = false) => {
+        patchBuffer += text;
+        const lines = patchBuffer.split('\n');
+        patchBuffer = lines.pop() || '';
+        lines.forEach(applyPatchLine);
+        if (flush && patchBuffer.trim()) {
+          applyPatchLine(patchBuffer);
+          patchBuffer = '';
+        }
+      };
       while (!finished && !editorClosed) {
         try {
           const result = await api('GET', '/copilot/chats/' + encodeURIComponent(editorChatId) + '/events?after=' + after);
           after = result.next;
           (result.events || []).forEach(event => {
             const data = event.data || {};
-            if (event.type === 'assistant_delta' && data.text) {
-              if (!began) { ed.clear(); began = true; }
-              ed.append(data.text);
-              upd();
-            } else if (event.type === 'assistant_final' && typeof data.content === 'string' && data.content) {
-              if (ed.get() !== data.content) ed.set(data.content);
-              began = true;
-              upd();
+            if (event.type === (mode === 'patch' ? 'editor_patch_delta' : 'assistant_delta') && data.text) {
+              if (mode === 'patch') {
+                patchStream += data.text;
+                consumePatchText(data.text);
+              } else {
+                if (!began) { ed.clear(); began = true; }
+                ed.append(data.text);
+                upd();
+              }
+            } else if (event.type === (mode === 'patch' ? 'editor_patch_final' : 'assistant_final') &&
+                typeof data.content === 'string' && data.content) {
+              if (mode === 'patch') {
+                if (data.content !== patchStream) {
+                  patchBuffer = '';
+                  patchStream = data.content;
+                  consumePatchText(data.content);
+                }
+                consumePatchText('', true);
+              } else {
+                if (ed.get() !== data.content) ed.set(data.content);
+                began = true;
+                upd();
+              }
             } else if (event.type === 'error') {
               editorFailed = true;
               toast(data.message || 'Copilot gagal mengedit file', 'err');
@@ -1214,9 +1308,10 @@ async function openEditor(name, copilotChatId) {
       }
       if (!began && !editorFailed) {
         editorFailed = true;
-        toast('Copilot tidak menghasilkan teks', 'err');
+        toast(mode === 'patch' ? 'Copilot tidak menghasilkan patch yang dapat diterapkan' : 'Copilot tidak menghasilkan teks', 'err');
       }
       if (!editorFailed && !editorClosed) toast('Selesai • periksa perubahan lalu Simpan');
+      else if (patchCount && !editorClosed) toast(patchCount + ' patch diterapkan; sebagian patch gagal.', 'err');
     } catch (e) {
       toast(e.message || 'Permintaan editor gagal dikirim', 'err');
     } finally {
@@ -2196,10 +2291,17 @@ function setView(view) {
 }
 
 const CP = {
-  chats: [], active: null, after: 0, pollTimer: null, polling: false, loaded: false,
+  chats: [], active: LS.get('vpsacc_copilot_active', null), after: 0, replayUntil: 0, pollTimer: null, polling: false, loaded: false,
   assistantNode: null, assistantText: '', activities: new Map(), busy: false, authenticated: false,
+  settings: null,
   loginJobId: null, loginAfter: 0, loginOutput: '', loginPollTimer: null, loginPolling: false, loginStarting: false
 };
+
+function setActiveCopilotChat(id) {
+  CP.active = id || null;
+  if (CP.active) LS.set('vpsacc_copilot_active', CP.active);
+  else LS.del('vpsacc_copilot_active');
+}
 
 function copilotScroll() {
   const box = $('#copilotMessages');
@@ -2260,7 +2362,17 @@ function copilotCommandActivity(id, label, command, cwd) {
     body.append(h('pre', 'copilot-command-output'));
     node.append(summary, body);
     $('#copilotMessages').append(node);
-    if (id) CP.activities.set(id, node);
+    if (id) {
+      CP.activities.set(id, node);
+      node.dataset.activityId = id;
+      node.addEventListener('toggle', () => {
+        if (!CP.active || !node.dataset.activityId) return;
+        const key = 'vpsacc_copilot_command_open_' + encodeURIComponent(CP.active) + '_' + encodeURIComponent(node.dataset.activityId);
+        LS.set(key, node.open ? '1' : '0');
+      });
+      const key = 'vpsacc_copilot_command_open_' + encodeURIComponent(CP.active || '') + '_' + encodeURIComponent(id);
+      node.open = LS.get(key, '0') === '1';
+    }
     copilotScroll();
   }
   if (label) $('.copilot-command-state', node).textContent = label;
@@ -2288,11 +2400,20 @@ function renderCopilotHistory(chat) {
   CP.activities.clear();
   CP.assistantNode = null;
   CP.assistantText = '';
-  (chat.messages || []).forEach(m => copilotMessage(m.role, m.content));
-  (chat.activities || []).forEach(a => {
+  const history = [
+    ...(chat.messages || []).map(message => ({ kind: 'message', at: message.at || 0, message })),
+    ...(chat.activities || []).map(activity => ({ kind: 'activity', at: activity.startedAt || activity.endedAt || 0, activity }))
+  ].sort((a, b) => a.at - b.at);
+  history.forEach(item => {
+    if (item.kind === 'message') {
+      copilotMessage(item.message.role, item.message.content);
+      return;
+    }
+    const a = item.activity;
     if (a.kind === 'command') {
-      const node = copilotCommandActivity(null, 'Command • ' + (a.code === 0 ? 'selesai' : 'kode ' + a.code), a.command, a.cwd);
-      if (a.code !== 0) node.classList.add('failed');
+      const label = a.running ? 'Berjalan' : (a.error ? 'Gagal' : (a.signal ? 'Dihentikan' : (a.code === 0 ? 'Selesai' : 'Kode ' + a.code)));
+      const node = copilotCommandActivity(a.id, label, a.command, a.cwd);
+      if (a.error || (a.code != null && a.code !== 0)) node.classList.add('failed');
       appendCopilotCommandOutput(node, a.output || '');
       if (a.error) appendCopilotCommandOutput(node, '\n' + a.error);
     } else {
@@ -2335,11 +2456,75 @@ function updateCopilotControls() {
   $('#copilotScope').textContent = CP.scope ? 'Scope ' + CP.scope : '';
   $('#copilotScope').classList.toggle('full', CP.scope === '/');
 }
+async function openCopilotSettings() {
+  try {
+    const result = await api('GET', '/copilot/settings');
+    const settings = result.settings;
+    const form = h('div', 'copilot-settings-form');
+    const hint = h('div', 'copilot-settings-hint',
+      'Preferensi berlaku untuk semua chat Copilot. Batas scope dan konfirmasi command tetap mengikuti pengaturan panel.');
+    const selectField = (label, current, options) => {
+      const field = h('label', 'copilot-setting-field');
+      field.append(h('span', 'copilot-setting-label', label));
+      const select = h('select', 'copilot-setting-select');
+      options.forEach(([value, name]) => {
+        const option = h('option', null, name);
+        option.value = value;
+        select.append(option);
+      });
+      select.value = current;
+      field.append(select);
+      return { field, select };
+    };
+    const language = selectField('Bahasa jawaban', settings.language, [
+      ['auto', 'Ikuti bahasa chat'],
+      ['id', 'Bahasa Indonesia'],
+      ['en', 'English']
+    ]);
+    const verbosity = selectField('Panjang jawaban', settings.verbosity, [
+      ['concise', 'Ringkas'],
+      ['balanced', 'Seimbang'],
+      ['detailed', 'Rinci']
+    ]);
+    const customLabel = h('label', 'copilot-setting-field');
+    customLabel.append(h('span', 'copilot-setting-label', 'Prompt tambahan (system prompt)'));
+    const instructions = h('textarea', 'copilot-setting-instructions');
+    instructions.rows = 8;
+    instructions.maxLength = 12000;
+    instructions.placeholder = 'Contoh: utamakan langkah praktis, gunakan Bahasa Indonesia, dan jelaskan perubahan file secara singkat.';
+    instructions.value = settings.instructions || '';
+    customLabel.append(instructions);
+    const save = h('button', 'btn copilot-settings-save', 'Simpan pengaturan');
+    save.type = 'button';
+    form.append(hint, language.field, verbosity.field, customLabel, save);
+    sheet('Pengaturan Copilot', [{ node: form }]);
+    save.onclick = async () => {
+      save.disabled = true;
+      try {
+        const updated = await api('PUT', '/copilot/settings', {
+          language: language.select.value,
+          verbosity: verbosity.select.value,
+          instructions: instructions.value
+        });
+        CP.settings = updated.settings;
+        closeOv();
+        toast('Pengaturan Copilot disimpan');
+      } catch (e) {
+        toast(e.message || 'Pengaturan Copilot gagal disimpan', 'err');
+      } finally {
+        save.disabled = false;
+      }
+    };
+  } catch (e) {
+    toast(e.message || 'Pengaturan Copilot gagal dibuka', 'err');
+  }
+}
 async function loadCopilotChat(id) {
   try {
     const chat = await api('GET', '/copilot/chats/' + encodeURIComponent(id));
-    CP.active = chat.id;
+    setActiveCopilotChat(chat.id);
     CP.after = chat.running ? Math.max(0, chat.turnStartSeq - 1) : chat.eventSeq;
+    CP.replayUntil = chat.running ? chat.eventSeq : 0;
     renderCopilotHistory(chat);
     renderCopilotChats();
     updateCopilotControls();
@@ -2377,8 +2562,8 @@ async function loadCopilot() {
     const data = await api('GET', '/copilot/chats');
     CP.chats = data.chats || [];
     CP.loaded = true;
-    if (CP.active && !CP.chats.some(c => c.id === CP.active)) CP.active = null;
-    if (!CP.active && CP.chats.length) CP.active = CP.chats[0].id;
+    if (CP.active && !CP.chats.some(c => c.id === CP.active)) setActiveCopilotChat(null);
+    if (!CP.active && CP.chats.length) setActiveCopilotChat(CP.chats[0].id);
     renderCopilotChats();
     updateCopilotControls();
     if (CP.active) await loadCopilotChat(CP.active);
@@ -2557,11 +2742,14 @@ function handleCopilotEvent(event) {
     const node = copilotCommandActivity(data.id, 'Berjalan', data.command || '', data.cwd || '');
     node.classList.remove('failed');
   } else if (event.type === 'command_output') {
+    if (event.seq <= CP.replayUntil) return;
     const node = copilotCommandActivity(data.id, 'Berjalan');
     appendCopilotCommandOutput(node, data.text || '');
   } else if (event.type === 'command_end') {
-    const node = copilotCommandActivity(data.id, data.code === 0 ? 'Selesai' : 'Kode ' + data.code);
-    node.classList.toggle('failed', data.code !== 0);
+    const label = data.error ? 'Gagal' : (data.signal ? 'Dihentikan' : (data.code === 0 ? 'Selesai' : 'Kode ' + data.code));
+    const node = copilotCommandActivity(data.id, label);
+    node.classList.toggle('failed', !!data.error || (data.code != null && data.code !== 0));
+    if (data.error) appendCopilotCommandOutput(node, '\n' + data.error);
   } else if (event.type === 'approval_required') {
     const existing = CP.activities.get(data.id);
     const isCommand = !!(existing && existing.classList.contains('copilot-command-drawer'));
@@ -2608,7 +2796,7 @@ function handleCopilotEvent(event) {
 async function newCopilotChat() {
   try {
     const chat = await api('POST', '/copilot/chats', {});
-    CP.active = chat.id;
+    setActiveCopilotChat(chat.id);
     await loadCopilot();
     if (window.innerWidth <= 680) $('#copilotSidebar').classList.add('closed');
   } catch (e) {
@@ -2640,7 +2828,7 @@ async function deleteCopilotChat() {
   if (!CP.active || !(await confirmD('Hapus chat?', 'Riwayat chat dan aktivitasnya akan dihapus.', 'Hapus', true))) return;
   try {
     await api('DELETE', '/copilot/chats/' + encodeURIComponent(CP.active));
-    CP.active = null;
+    setActiveCopilotChat(null);
     await loadCopilot();
   } catch (e) {
     toast(e.message || 'Chat gagal dihapus', 'err');
@@ -2775,6 +2963,7 @@ function wire() {
   $('#copilotLogin').onclick = startCopilotLogin;
   $('#copilotLoginCopy').onclick = () => copyText($('#copilotLoginCode').textContent)
     .then(() => toast('Kode verifikasi disalin'), () => toast('Gagal menyalin kode', 'err'));
+  $('#copilotSettings').onclick = openCopilotSettings;
   $('#copilotDelete').onclick = deleteCopilotChat;
   $('#copilotComposer').addEventListener('submit', sendCopilotMessage);
   $('#copilotInput').addEventListener('keydown', e => {
