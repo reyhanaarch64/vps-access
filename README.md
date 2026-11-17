@@ -1,10 +1,10 @@
 # VPS panel
 
-Panel administrasi VPS pribadi berbasis Node.js/Express dengan file manager, terminal interaktif, dan process manager. Nama panel otomatis mengikuti hostname VPS.
+Panel administrasi VPS pribadi berbasis Node.js/Express dengan file manager, terminal interaktif, process manager, dan Copilot.
 
 ## Runtime
 
-- Node.js 18 atau lebih baru.
+- Node.js 20.19+ atau 22.12+.
 - Linux dengan `/proc` aktif.
 - `node-pty` membutuhkan toolchain native saat instalasi (`python3`, `make`, dan compiler C/C++).
 - Mode `--scope=root` membutuhkan `bubblewrap` (`bwrap`).
@@ -38,3 +38,9 @@ Process manager membaca proses host melalui `/proc`, termasuk proses terminal we
 Frontend menggunakan xterm.js dan FitAddon melalui CDN. Backend menggunakan `node-pty` dan WebSocket pada port HTTP yang sama (`0.0.0.0:9900`); HTTP dan port NAT forwarding tetap seperti konfigurasi sebelumnya. Ticket WebSocket bersifat sekali pakai, terikat ke IP koneksi, dan kedaluwarsa setelah 30 detik. Token Bearer utama tidak dikirim melalui URL WebSocket.
 
 Jika CDN tidak dapat dijangkau dari browser, library xterm.js tidak akan termuat. Jika mode `/root` gagal membuat shell, pastikan `bwrap` tersedia dan namespace PID/mount diizinkan oleh kernel/provider VPS.
+
+## Copilot
+
+Tab Copilot dan tombol robot di editor menggunakan GitHub Copilot SDK. Login dilakukan dari tab Copilot melalui alur OAuth device-code: buka halaman GitHub yang ditampilkan dan masukkan kode verifikasi. Login disimpan pada home Copilot khusus panel di `~/.vpsacc-copilot`; login CLI terpisah di `~/.copilot` tidak otomatis digunakan. Jika VPS tidak menyediakan system keychain, panel meminta persetujuan sebelum menyimpan token tanpa enkripsi di `config.json`; folder home panel dibatasi ke permission `0700`. Pemakaian menggunakan kuota dan hak akses akun Copilot yang ditautkan, termasuk batas akun Free bila digunakan.
+
+File yang dikelola tool Copilot langsung berubah di disk dalam scope panel. Sebaliknya, hasil dari Copilot di editor dikirim bertahap ke buffer editor dan belum tersimpan sampai tombol **Simpan** ditekan. Command inspeksi tertentu tersedia tanpa konfirmasi; command shell lainnya menampilkan command dan output, lalu harus disetujui di UI sebelum dijalankan. Command berjalan dengan permission proses panel: mode `/root` menggunakan `bubblewrap`, sedangkan `--scope=full` tidak memakai sandbox filesystem tambahan.

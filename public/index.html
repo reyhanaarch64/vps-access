@@ -125,6 +125,46 @@
     <div id="pkgList" class="proc-list"><div class="proc-empty">Memuat daftar package…</div></div>
   </section>
 
+  <section id="copilotView" class="workspace copilot-workspace hidden">
+    <aside class="copilot-sidebar" id="copilotSidebar">
+      <div class="copilot-sidehead">
+        <strong>Chat Copilot</strong>
+        <button id="copilotNew" class="term-action" type="button" title="Chat baru"><span class="ms">add</span></button>
+      </div>
+      <div id="copilotAuth" class="copilot-auth">
+        <div id="copilotAuthText">Memeriksa login Copilot…</div>
+        <button id="copilotLogin" class="btn copilot-login hidden" type="button">Login Copilot</button>
+        <div id="copilotLoginFlow" class="copilot-login-flow hidden">
+          <div class="copilot-login-hint">Buka halaman GitHub, masukkan kode ini, lalu setujui akses:</div>
+          <a id="copilotLoginUrl" class="hidden" target="_blank" rel="noopener noreferrer">Buka halaman login GitHub</a>
+          <div class="copilot-login-code">
+            <code id="copilotLoginCode"></code>
+            <button id="copilotLoginCopy" class="term-action" type="button" title="Salin kode"><span class="ms">content_copy</span></button>
+          </div>
+          <pre id="copilotLoginOutput"></pre>
+        </div>
+      </div>
+      <div id="copilotChatList" class="copilot-chat-list"></div>
+    </aside>
+    <div class="copilot-chat">
+      <div class="copilot-chathead">
+        <button id="copilotShowList" class="term-action copilot-back" type="button" title="Daftar chat"><span class="ms">arrow_back</span></button>
+        <strong id="copilotTitle">Pilih atau buat chat</strong>
+        <span id="copilotScope" class="copilot-scope"></span>
+        <button id="copilotDelete" class="term-action" type="button" title="Hapus chat" disabled><span class="ms">delete</span></button>
+      </div>
+      <div id="copilotMessages" class="copilot-messages">
+        <div class="copilot-empty">Tanyakan sesuatu atau minta Copilot mengelola file dalam scope panel.</div>
+      </div>
+      <div id="copilotApprovals" class="copilot-approvals"></div>
+      <form id="copilotComposer" class="copilot-composer">
+        <textarea id="copilotInput" rows="2" placeholder="Ketik pesan untuk Copilot…" autocomplete="off"></textarea>
+        <button id="copilotSend" class="copilot-send" type="submit" title="Kirim" aria-label="Kirim"><span class="ms">send</span></button>
+        <div class="copilot-policy">Mode inspeksi cepat: command inspeksi tertentu berjalan tanpa konfirmasi. Command lainnya perlu persetujuan.</div>
+      </form>
+    </div>
+  </section>
+
   <div id="pasteBar" class="paste hidden">
     <span class="ms">content_paste</span>
     <div class="paste-txt" id="pasteTxt"></div>
@@ -138,6 +178,7 @@
     <button class="tab add" id="tabAdd" type="button"><span class="circle"><span class="ms">add</span></span>Baru</button>
     <button class="tab" id="tabProcesses" type="button"><span class="ms">monitor_heart</span>Proses</button>
     <button class="tab" id="tabPackages" type="button"><span class="ms">inventory_2</span>Package</button>
+    <button class="tab" id="tabCopilot" type="button"><span class="ms">smart_toy</span>Copilot</button>
   </nav>
   <nav class="tabbar selbar hidden" id="selbar">
     <button class="tab" id="sbCopy" type="button"><span class="ms">content_copy</span>Salin</button>
@@ -152,6 +193,7 @@
 <input type="file" id="fileInp" multiple hidden>
 
 <script defer src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/dayjs/1.11.13/dayjs.min.js"></script>

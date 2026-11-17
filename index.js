@@ -15,6 +15,9 @@ const { spawn, execFileSync } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const pty = require('node-pty');
 const { WebSocketServer, WebSocket } = require('ws');
+const { createCopilotApi } = require('./copilot');
+
+let copilotApi = null;
 
 const PORT = 9900;
 const HOST = '0.0.0.0';
@@ -1530,8 +1533,19 @@ function killAll() {
     if (session.running) { try { session.pty.kill('SIGKILL'); } catch (e) { /* sudah berhenti */ } }
   }
 }
-process.on('SIGTERM', () => { killAll(); setTimeout(() => process.exit(0), 300); });
-process.on('SIGINT', () => { killAll(); setTimeout(() => process.exit(0), 300); });
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  killAll();
+  if (copilotApi) {
+    try { await Promise.race([copilotApi.stop(), new Promise(resolve => setTimeout(resolve, 2000))]); }
+    catch (e) { console.error('[copilot] gagal menutup SDK', e); }
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
 const jobOf = id => {
   const j = jobs.get(String(id));
@@ -1732,6 +1746,10 @@ app.get('/api/pkg/job/:id', wrap(async (req, res) => {
   const from = Math.max(0, parseInt(req.query.from, 10) || 0);
   res.json({ status: j.status, code: j.code, log: j.log.slice(from), next: j.log.length });
 }));
+
+copilotApi = createCopilotApi(app, {
+  wrap, HttpError, guard, scope: SCOPE, block: BLOCK, validName, dropPublicUnder
+});
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'endpoint tidak ada' }));
 
