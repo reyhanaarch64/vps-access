@@ -111,7 +111,49 @@ function toSdkConfig(server) {
   };
 }
 
-function createMcpPermissionHandler({ store, approvals, emit, approvalMs = MCP_APPROVAL_MS }) {
+function sanitizeMcpArgs(args, headers) {
+  const secrets = [];
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (typeof value !== 'string' || !value) continue;
+    secrets.push(value);
+    if (name.toLowerCase() === 'authorization') {
+      const credential = value.match(/^(?:Bearer|Token)\s+(.+)$/i);
+      if (credential) secrets.push(credential[1]);
+    }
+  }
+  const sensitiveKey = /(?:authorization|token|secret|password|credential|api.?key)/i;
+  const seen = new WeakSet();
+  function clean(value, key, depth) {
+    if (sensitiveKey.test(key || '')) return '[disamarkan]';
+    if (typeof value === 'string') {
+      let result = value;
+      for (const secret of secrets) result = result.split(secret).join('[disamarkan]');
+      return result.slice(0, 2000);
+    }
+    if (!value || typeof value !== 'object') return value;
+    if (depth > 8 || seen.has(value)) return '[tidak ditampilkan]';
+    seen.add(value);
+    if (Array.isArray(value)) return value.slice(0, 100).map(item => clean(item, '', depth + 1));
+    const result = {};
+    for (const [childKey, child] of Object.entries(value).slice(0, 100)) {
+      result[childKey.slice(0, 256)] = clean(child, childKey, depth + 1);
+    }
+    return result;
+  }
+  try {
+    let result = clean(args || {}, '', 0);
+    let serialized = JSON.stringify(result);
+    if (serialized.length > 8000) {
+      result = { truncated: serialized.slice(0, 8000) };
+      serialized = JSON.stringify(result);
+    }
+    return result;
+  } catch {
+    return { unavailable: 'argumen tidak dapat ditampilkan' };
+  }
+}
+
+function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => {}, approvalMs = MCP_APPROVAL_MS }) {
   return (chat, request) => {
     if (!request || request.kind !== 'mcp') {
       return Promise.resolve({ kind: 'reject', feedback: 'Permission request ini tidak didukung panel.' });
@@ -125,13 +167,7 @@ function createMcpPermissionHandler({ store, approvals, emit, approvalMs = MCP_A
       return Promise.resolve({ kind: 'approve-once' });
     }
     const id = request.toolCallId || crypto.randomBytes(12).toString('hex');
-    let args = request.args || {};
-    try {
-      const serialized = JSON.stringify(args);
-      if (serialized.length > 8000) args = { truncated: serialized.slice(0, 8000) };
-    } catch {
-      args = { unavailable: 'argumen tidak dapat ditampilkan' };
-    }
+    const args = sanitizeMcpArgs(request.args, server.headers);
     emit(chat, 'mcp_approval_required', {
       id,
       serverName: server.name,
@@ -140,17 +176,37 @@ function createMcpPermissionHandler({ store, approvals, emit, approvalMs = MCP_A
       args
     });
     return new Promise(resolve => {
+      const finish = resolve;
       const timer = setTimeout(() => {
         approvals.delete(id);
         emit(chat, 'approval_result', { id, approved: false, reason: 'permintaan konfirmasi kedaluwarsa' });
-        resolve({ kind: 'reject', feedback: 'Persetujuan MCP kedaluwarsa.' });
+        finish({ kind: 'reject', feedback: 'Persetujuan MCP kedaluwarsa.' });
       }, approvalMs);
       approvals.set(id, {
         chatId: chat.id,
-        resolve(approved) {
+        kind: 'mcp',
+        resolve(approved, rememberReadOnly = false) {
           clearTimeout(timer);
           approvals.delete(id);
-          resolve(approved
+          if (approved && rememberReadOnly) {
+            const currentServer = store.mcpServers.find(item => item.name === server.name);
+            const currentTool = currentServer && currentServer.tools.find(item => item.name === request.toolName);
+            if (!currentTool) {
+              finish({ kind: 'reject', feedback: 'Tool MCP tidak lagi terpasang.' });
+              return;
+            }
+            const previous = currentTool.requireApproval;
+            currentTool.requireApproval = false;
+            try { saveStore(); }
+            catch (error) {
+              currentTool.requireApproval = previous;
+              const reason = 'Pengaturan persetujuan MCP gagal disimpan.';
+              finish({ kind: 'reject', feedback: reason });
+              emit(chat, 'approval_result', { id, approved: false, reason });
+              throw error;
+            }
+          }
+          finish(approved
             ? { kind: 'approve-once', approvedInteractively: true }
             : { kind: 'reject', feedback: 'Pengguna menolak pemanggilan tool MCP.' });
         }
@@ -202,6 +258,7 @@ module.exports = {
   normalizeMcpServers,
   publicMcpServer,
   redactMcpError,
+  sanitizeMcpArgs,
   toSdkConfig,
   validateMcpServer
 };

@@ -9,6 +9,7 @@ const {
   discoverMcpTools,
   publicMcpServer,
   redactMcpError,
+  sanitizeMcpArgs,
   validateMcpServer
 } = require('./mcp');
 
@@ -56,9 +57,18 @@ test('redacts headers from connection errors and public settings', () => {
   });
   assert.deepEqual(publicServer.headerNames, ['Authorization']);
   assert.equal(JSON.stringify(publicServer).includes('private-value'), false);
+  assert.deepEqual(sanitizeMcpArgs({
+    query: 'private-value',
+    access_token: 'other-secret',
+    nested: { password: 'secret' }
+  }, config.headers), {
+    query: '[disamarkan]',
+    access_token: '[disamarkan]',
+    nested: { password: '[disamarkan]' }
+  });
 });
 
-test('MCP tool calls require approval by default and honor explicit auto-approval', async () => {
+test('MCP approval is per invocation or saved per tool and auto-approval requires explicit readOnly', async () => {
   const chat = { id: 'chat-1' };
   const events = [];
   const store = {
@@ -70,10 +80,12 @@ test('MCP tool calls require approval by default and honor explicit auto-approva
     }]
   };
   const approvals = new Map();
+  let saved = 0;
   const handler = createMcpPermissionHandler({
     store,
     approvals,
     emit: (...args) => events.push(args),
+    saveStore: () => { saved++; },
     approvalMs: 1000
   });
 
@@ -90,21 +102,35 @@ test('MCP tool calls require approval by default and honor explicit auto-approva
   approvals.get('call-1').resolve(true);
   assert.deepEqual(await pending, { kind: 'approve-once', approvedInteractively: true });
 
+  const remembered = handler(chat, {
+    kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search', toolCallId: 'call-remember'
+  });
+  approvals.get('call-remember').resolve(true, true);
+  assert.deepEqual(await remembered, { kind: 'approve-once', approvedInteractively: true });
+  assert.equal(store.mcpServers[0].tools[0].requireApproval, false);
+  assert.equal(saved, 1);
   assert.deepEqual(await handler(chat, {
-    kind: 'mcp', serverName: 'docs', toolName: 'lookup', toolTitle: 'Lookup', readOnly: true
+    kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search', readOnly: true
   }), { kind: 'approve-once' });
 
   const mutating = handler(chat, {
     kind: 'mcp',
     serverName: 'docs',
-    toolName: 'lookup',
-    toolTitle: 'Lookup',
+    toolName: 'search',
+    toolTitle: 'Search',
     toolCallId: 'call-mutating',
     readOnly: false
   });
   assert.equal(events.at(-1)[1], 'mcp_approval_required');
   approvals.get('call-mutating').resolve(false);
   assert.deepEqual(await mutating, { kind: 'reject', feedback: 'Pengguna menolak pemanggilan tool MCP.' });
+
+  const unknown = handler(chat, {
+    kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search', toolCallId: 'call-unknown'
+  });
+  assert.equal(events.at(-1)[1], 'mcp_approval_required');
+  approvals.get('call-unknown').resolve(true);
+  assert.deepEqual(await unknown, { kind: 'approve-once', approvedInteractively: true });
 });
 
 test('discovers tools using a temporary remote MCP session', async () => {
@@ -155,12 +181,13 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
   let invalidated = 0;
   let activeConfigChanges = 0;
   let configChangesStarted = 0;
+  let discoveredTools = [{ name: 'search', description: 'Find documentation' }];
   const copilot = {
     async createSession() {
       return {
         rpc: {
           tools: { initializeAndValidate: async () => ({}) },
-          mcp: { listTools: async () => ({ tools: [{ name: 'search', description: 'Find documentation' }] }) }
+          mcp: { listTools: async () => ({ tools: discoveredTools }) }
         },
         disconnect: async () => {}
       };
@@ -207,9 +234,58 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
   assert.equal(persisted, 2);
   assert.equal(activeConfigChanges, 0);
 
+  discoveredTools = [
+    { name: 'search', description: 'Updated docs search' },
+    { name: 'create', description: 'Create a document' }
+  ];
+  const updated = response();
+  await routes.get('PUT /api/copilot/mcp/servers/:name')({
+    params: { name: 'docs' },
+    body: {
+      url: 'https://mcp.example/v2/mcp',
+      headers: { 'X-Workspace': 'private-workspace' },
+      preserveHeaderNames: [],
+      removeHeaderNames: ['Authorization']
+    }
+  }, updated);
+  assert.equal(updated.body.server.url, 'https://mcp.example/v2/mcp');
+  assert.deepEqual(updated.body.server.headerNames, ['X-Workspace']);
+  assert.equal(JSON.stringify(updated.body).includes('private-workspace'), false);
+  assert.deepEqual(store.mcpServers[0].tools.map(tool => [tool.name, tool.requireApproval]), [
+    ['search', false], ['create', true]
+  ]);
+  assert.equal(store.mcpServers[0].headers.Authorization, undefined);
+  assert.equal(store.mcpServers[0].headers['X-Workspace'], 'private-workspace');
+  assert.equal(invalidated, 3);
+  assert.equal(persisted, 3);
+
+  const preserved = response();
+  await routes.get('PUT /api/copilot/mcp/servers/:name')({
+    params: { name: 'docs' },
+    body: {
+      url: 'https://mcp.example/v2/mcp',
+      headers: {},
+      preserveHeaderNames: ['X-Workspace']
+    }
+  }, preserved);
+  assert.deepEqual(preserved.body.server.headerNames, ['X-Workspace']);
+  assert.equal(JSON.stringify(preserved.body).includes('private-workspace'), false);
+  assert.equal(store.mcpServers[0].headers['X-Workspace'], 'private-workspace');
+  assert.equal(invalidated, 4);
+  assert.equal(persisted, 4);
+
+  const allowedReadOnly = response();
+  await routes.get('PUT /api/copilot/mcp/servers/:name/tool-policy')({
+    params: { name: 'docs' }, body: { allowAllReadOnly: true }
+  }, allowedReadOnly);
+  assert.equal(allowedReadOnly.body.readOnlyOnly, true);
+  assert.deepEqual(store.mcpServers[0].tools.map(tool => tool.requireApproval), [false, false]);
+  assert.equal(invalidated, 5);
+  assert.equal(persisted, 5);
+
   await assert.rejects(routes.get('PUT /api/copilot/mcp/servers/:name/tool-policy')({
     params: { name: 'docs' }, body: { toolName: 'search', requireApproval: 'no' }
   }, response()));
-  assert.equal(configChangesStarted, 3);
+  assert.equal(configChangesStarted, 6);
   assert.equal(activeConfigChanges, 0);
 });

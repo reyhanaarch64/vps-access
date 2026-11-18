@@ -19,8 +19,17 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,0..1,0&display=block">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
-<script src="/theme.js"></script>
-<link rel="stylesheet" href="/style.css">
+<script src="/js/core/theme.js"></script>
+<link rel="stylesheet" href="/css/core/base.css">
+<link rel="stylesheet" href="/css/editor/editor.css">
+<link rel="stylesheet" href="/css/files/search.css">
+<link rel="stylesheet" href="/css/core/feedback.css">
+<link rel="stylesheet" href="/css/editor/codemirror.css">
+<link rel="stylesheet" href="/css/terminal/jobs.css">
+<link rel="stylesheet" href="/css/terminal/terminal.css">
+<link rel="stylesheet" href="/css/processes/processes.css">
+<link rel="stylesheet" href="/css/files/search-filters.css">
+<link rel="stylesheet" href="/css/copilot/copilot.css">
 </head>
 <body data-host="{{HOSTNAME}}">
 <div id="bar" class="loadbar hidden"></div>
@@ -236,7 +245,24 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/ruby/ruby.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/perl/perl.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/diff/diff.min.js"></script>
-<script defer src="/copilot-mcp.js"></script>
+<!-- Ordered classic scripts share lexical bindings; keep this sequence aligned with the module categories. -->
+<script defer src="/js/core/runtime.js"></script>
+<script defer src="/js/files/list.js"></script>
+<script defer src="/js/files/actions.js"></script>
+<script defer src="/js/editor/editor.js"></script>
+<script defer src="/js/files/search.js"></script>
+<script defer src="/js/core/auth.js"></script>
+<script defer src="/js/terminal/sessions.js"></script>
+<script defer src="/js/core/theme-ui.js"></script>
+<script defer src="/js/packages/packages.js"></script>
+<script defer src="/js/copilot/copilot.js"></script>
+<script defer src="/js/processes/processes.js"></script>
+<script defer src="/js/core/events.js"></script>
+<script defer src="/js/files/types.js"></script>
+<script defer src="/js/terminal/jobs.js"></script>
+<script defer src="/js/terminal/setup.js"></script>
+<script defer src="/js/core/pwa-install.js"></script>
+<script defer src="/js/copilot/mcp-manager.js"></script>
 <script defer src="/app.js"></script>
 </body>
 </html>

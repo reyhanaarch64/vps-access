@@ -218,9 +218,16 @@ function registerCopilotChatRoutes(app, deps) {
     const chat = getChat(req.params.id);
     const pending = approvals.get(req.params.approvalId);
     if (!pending || pending.chatId !== chat.id) throw new HttpError(404, 'konfirmasi tidak ditemukan atau sudah kedaluwarsa');
-    if (typeof (req.body || {}).approve !== 'boolean') throw new HttpError(400, 'approve harus boolean');
-    pending.resolve(req.body.approve);
-    emit(chat, 'approval_result', { id: req.params.approvalId, approved: req.body.approve });
+    const body = req.body || {};
+    if (typeof body.approve !== 'boolean') throw new HttpError(400, 'approve harus boolean');
+    if (body.rememberReadOnly !== undefined && typeof body.rememberReadOnly !== 'boolean') {
+      throw new HttpError(400, 'rememberReadOnly harus boolean');
+    }
+    if (body.rememberReadOnly && (!body.approve || pending.kind !== 'mcp')) {
+      throw new HttpError(400, 'izin tersimpan hanya tersedia untuk pemanggilan MCP yang disetujui');
+    }
+    pending.resolve(body.approve, body.rememberReadOnly === true);
+    emit(chat, 'approval_result', { id: req.params.approvalId, approved: body.approve });
     res.json({ ok: true });
   }));
 }

@@ -110,7 +110,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
   let sessionConfigChanging = false;
   let sessionCreations = 0;
   const mcpPermissionHandler = createMcpPermissionHandler({
-    store, approvals, emit, approvalMs: APPROVAL_MS
+    store, approvals, emit, saveStore, approvalMs: APPROVAL_MS
   });
 
   const fileTools = createCopilotFileTools({
