@@ -2307,11 +2307,58 @@ function copilotScroll() {
   const box = $('#copilotMessages');
   box.scrollTop = box.scrollHeight;
 }
+function enhanceCopilotCodeBlocks(body) {
+  body.querySelectorAll('pre').forEach(pre => {
+    const code = pre.querySelector('code');
+    if (!code) return;
+
+    const source = code.textContent || '';
+    const lineCount = source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
+    const wrapper = h('div', 'copilot-code-block');
+    const toolbar = h('div', 'copilot-code-toolbar');
+    const copy = h('button', 'copilot-code-button');
+    copy.type = 'button';
+    copy.title = 'Salin kode';
+    copy.setAttribute('aria-label', 'Salin kode');
+    copy.append(ic('content_copy'), h('span', null, 'Salin'));
+    copy.onclick = async () => {
+      copy.disabled = true;
+      try {
+        await copyText(source);
+        copy.lastChild.textContent = 'Tersalin';
+        setTimeout(() => { copy.lastChild.textContent = 'Salin'; }, 1400);
+      } catch (error) {
+        toast('Gagal menyalin kode', 'err');
+      } finally {
+        copy.disabled = false;
+      }
+    };
+    toolbar.append(copy);
+
+    if (lineCount > 50) {
+      pre.classList.add('copilot-code-collapsed');
+      const toggle = h('button', 'copilot-code-button copilot-code-toggle', 'Lihat selengkapnya');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.onclick = () => {
+        const expanded = pre.classList.contains('copilot-code-collapsed');
+        pre.classList.toggle('copilot-code-collapsed', !expanded);
+        toggle.textContent = expanded ? 'Tutup' : 'Lihat selengkapnya';
+        toggle.setAttribute('aria-expanded', String(expanded));
+      };
+      toolbar.append(toggle);
+    }
+
+    pre.parentNode.insertBefore(wrapper, pre);
+    wrapper.append(toolbar, pre);
+  });
+}
 function renderCopilotMarkdown(body, text) {
   try {
     if (window.marked && typeof window.marked.parse === 'function' && window.DOMPurify) {
       const html = window.marked.parse(text, { gfm: true });
       body.innerHTML = window.DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+      enhanceCopilotCodeBlocks(body);
       return;
     }
   } catch (e) {}
@@ -2450,6 +2497,7 @@ function updateCopilotControls() {
   $('#copilotDelete').disabled = !chat || CP.busy || chat.running;
   $('#copilotInput').disabled = !chat || !CP.authenticated || CP.busy || !!(chat && chat.running);
   $('#copilotSend').disabled = $('#copilotInput').disabled;
+  $('#copilotPlus').disabled = !CP.authenticated || CP.loading || CP.busy || !!(chat && chat.running);
   $('#copilotNew').disabled = !CP.authenticated || CP.busy || !!CP.loading;
   $('#copilotLogin').disabled = !!CP.loading || CP.loginStarting || !!CP.loginJobId;
   $('#copilotLogin').classList.toggle('hidden', CP.authenticated);
@@ -2750,14 +2798,21 @@ function handleCopilotEvent(event) {
     const node = copilotCommandActivity(data.id, label);
     node.classList.toggle('failed', !!data.error || (data.code != null && data.code !== 0));
     if (data.error) appendCopilotCommandOutput(node, '\n' + data.error);
-  } else if (event.type === 'approval_required') {
+  } else if (event.type === 'approval_required' || event.type === 'mcp_approval_required') {
     const existing = CP.activities.get(data.id);
+    const isMcp = event.type === 'mcp_approval_required';
     const isCommand = !!(existing && existing.classList.contains('copilot-command-drawer'));
     const node = isCommand
       ? copilotCommandActivity(data.id, 'Menunggu persetujuan', data.command || '', data.cwd || '')
-      : copilotActivity(data.id, 'Menunggu persetujuan command');
+      : copilotActivity(data.id, isMcp ? 'Menunggu persetujuan MCP tool' : 'Menunggu persetujuan command');
+    if (isMcp) {
+      node.dataset.mcpApproval = '1';
+      $('.copilot-activity-title', node).textContent = 'Menunggu persetujuan MCP tool';
+    }
     if (isCommand) node.open = true;
-    else copilotActivityText(node).textContent = '$ ' + data.command + '\nDi: ' + data.cwd;
+    else copilotActivityText(node).textContent = isMcp
+      ? data.serverName + ' / ' + (data.title || data.toolName) + '\n' + JSON.stringify(data.args || {}, null, 2)
+      : '$ ' + data.command + '\nDi: ' + data.cwd;
     const actions = h('div', 'copilot-approval-actions' + (isCommand ? ' copilot-command-actions' : ''));
     [['Izinkan sekali', true], ['Tolak', false]].forEach(([label, approve]) => {
       const button = h('button', approve ? 'btn' : 'btn secondary', label);
@@ -2784,7 +2839,12 @@ function handleCopilotEvent(event) {
     const actions = node && $('.copilot-approval-actions', node);
     if (node && node.classList.contains('copilot-command-drawer')) {
       $('.copilot-command-state', node).textContent = data.approved ? 'Disetujui' : 'Ditolak';
-    } else if (node) $('.copilot-activity-title', node).textContent = data.approved ? 'Command disetujui' : 'Command ditolak';
+    } else if (node) {
+      const isMcp = node.dataset.mcpApproval === '1';
+      $('.copilot-activity-title', node).textContent = data.approved
+        ? (isMcp ? 'MCP tool disetujui' : 'Command disetujui')
+        : (isMcp ? 'MCP tool ditolak' : 'Command ditolak');
+    }
     if (actions) actions.replaceChildren(h('span', 'copilot-note', (data.approved ? 'Disetujui' : 'Ditolak') + (data.reason ? ' • ' + data.reason : '')));
   } else if (event.type === 'error' || event.type === 'storage_error') {
     copilotMessage('system', data.message || 'Terjadi kesalahan Copilot.');
@@ -2966,6 +3026,7 @@ function wire() {
   $('#copilotSettings').onclick = openCopilotSettings;
   $('#copilotDelete').onclick = deleteCopilotChat;
   $('#copilotComposer').addEventListener('submit', sendCopilotMessage);
+  window.CopilotMcp.init({ api, toast, confirmD, openOv, closeOv });
   $('#copilotInput').addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();

@@ -159,6 +159,14 @@
       </div>
       <div id="copilotApprovals" class="copilot-approvals"></div>
       <form id="copilotComposer" class="copilot-composer">
+        <div class="copilot-add-wrap">
+          <button id="copilotPlus" class="copilot-add-button" type="button" aria-label="Tambah konektor" title="Tambah konektor">
+            <span class="ms">add</span>
+          </button>
+          <div id="copilotPlusMenu" class="copilot-add-menu hidden">
+            <button id="copilotMcpManage" type="button"><span class="ms">hub</span><span>MCP server</span></button>
+          </div>
+        </div>
         <textarea id="copilotInput" rows="2" placeholder="Ketik pesan untuk Copilot…" autocomplete="off"></textarea>
         <button id="copilotSend" class="copilot-send" type="submit" title="Kirim" aria-label="Kirim"><span class="ms">send</span></button>
         <div class="copilot-policy">Mode inspeksi cepat: command inspeksi tertentu berjalan tanpa konfirmasi. Command lainnya perlu persetujuan.</div>
@@ -228,6 +236,7 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/ruby/ruby.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/perl/perl.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/diff/diff.min.js"></script>
+<script defer src="/copilot-mcp.js"></script>
 <script defer src="/app.js"></script>
 </body>
 </html>

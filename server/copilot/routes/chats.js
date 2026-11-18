@@ -2,7 +2,8 @@
 
 function registerCopilotChatRoutes(app, deps) {
   const { wrap, HttpError, guard, MAX_PROMPT, MAX_FILE, path, fsp, store, createChatRecord,
-    getChat, approvals, getClient, sessions, saveStore, emit, getSession, crypto } = deps;
+    getChat, approvals, getClient, sessions, saveStore, emit, getSession, crypto,
+    assertSessionConfigReady } = deps;
   app.get('/api/copilot/chats', wrap(async (req, res) => {
     res.json({
       chats: store.chats
@@ -20,11 +21,13 @@ function registerCopilotChatRoutes(app, deps) {
   }));
 
   app.post('/api/copilot/chats', wrap(async (req, res) => {
+    assertSessionConfigReady();
     const chat = await createChatRecord();
     res.status(201).json({ id: chat.id, title: chat.title, messages: [], activities: [], running: false, eventSeq: 0 });
   }));
 
   app.post('/api/copilot/chats/for-directory', wrap(async (req, res) => {
+    assertSessionConfigReady();
     if (!req.body || typeof req.body.path !== 'string') throw new HttpError(400, 'path wajib diisi');
     const real = await guard(req.body.path);
     if (!(await fsp.stat(real)).isFile()) throw new HttpError(400, 'bukan file');
@@ -64,6 +67,7 @@ function registerCopilotChatRoutes(app, deps) {
   }));
 
   app.delete('/api/copilot/chats/:id', wrap(async (req, res) => {
+    assertSessionConfigReady();
     const chat = getChat(req.params.id);
     if (chat.running) throw new HttpError(409, 'chat yang sedang berjalan tidak bisa dihapus');
     for (const [id, pending] of approvals) {
@@ -83,6 +87,7 @@ function registerCopilotChatRoutes(app, deps) {
   }));
 
   app.post('/api/copilot/chats/:id/messages', wrap(async (req, res) => {
+    assertSessionConfigReady();
     const chat = getChat(req.params.id);
     if (chat.running) throw new HttpError(409, 'Copilot masih memproses pesan sebelumnya');
     const prompt = req.body && req.body.message;
@@ -90,6 +95,7 @@ function registerCopilotChatRoutes(app, deps) {
       throw new HttpError(400, 'pesan kosong atau terlalu panjang (maks 12000 karakter)');
     }
     const session = await getSession(chat);
+    assertSessionConfigReady();
     const message = prompt.trim();
     const previousTitle = chat.title;
     const previousUpdatedAt = chat.updatedAt;
@@ -121,6 +127,7 @@ function registerCopilotChatRoutes(app, deps) {
   }));
 
   app.post('/api/copilot/chats/:id/editor', wrap(async (req, res) => {
+    assertSessionConfigReady();
     const chat = getChat(req.params.id);
     if (chat.running) throw new HttpError(409, 'Copilot masih memproses pesan sebelumnya');
     const body = req.body || {};
@@ -137,6 +144,7 @@ function registerCopilotChatRoutes(app, deps) {
     const real = await guard(body.path);
     if (!(await fsp.stat(real)).isFile()) throw new HttpError(400, 'bukan file');
     const session = await getSession(chat);
+    assertSessionConfigReady();
     const instruction = body.prompt.trim();
     const mode = body.mode || 'patch';
     const message = 'Edit file ' + real + ': ' + instruction;

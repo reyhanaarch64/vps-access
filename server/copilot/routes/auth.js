@@ -3,7 +3,7 @@
 function registerCopilotAuthRoutes(app, deps) {
   const { wrap, HttpError, scope, getClient, getLoginJob, startLogin, enablePlaintextTokenStorage,
     store, SETTINGS_LANGUAGES, SETTINGS_VERBOSITIES, MAX_CUSTOM_INSTRUCTIONS, DEFAULT_SETTINGS,
-    sessions, saveStore, refreshClientAfterLogin } = deps;
+    sessions, saveStore, refreshClientAfterLogin, beginSessionConfigChange } = deps;
   app.get('/api/copilot/status', wrap(async (req, res) => {
     const copilot = await getClient();
     const status = await copilot.getAuthStatus();
@@ -40,21 +40,23 @@ function registerCopilotAuthRoutes(app, deps) {
       res.json({ settings: store.settings, applied: true });
       return;
     }
-    if (store.chats.some(chat => chat.running)) {
-      throw new HttpError(409, 'tunggu sampai semua chat Copilot selesai sebelum mengubah pengaturan');
+    const release = beginSessionConfigChange();
+    try {
+      for (const [chatId, session] of [...sessions.entries()]) {
+        await session.disconnect();
+        sessions.delete(chatId);
+      }
+      const previous = store.settings;
+      store.settings = next;
+      try { saveStore(); }
+      catch (error) {
+        store.settings = previous;
+        throw error;
+      }
+      res.json({ settings: store.settings, applied: true });
+    } finally {
+      release();
     }
-    for (const [chatId, session] of [...sessions.entries()]) {
-      await session.disconnect();
-      sessions.delete(chatId);
-    }
-    const previous = store.settings;
-    store.settings = next;
-    try { saveStore(); }
-    catch (error) {
-      store.settings = previous;
-      throw error;
-    }
-    res.json({ settings: store.settings, applied: true });
   }));
 
   app.post('/api/copilot/login', wrap(async (req, res) => {
