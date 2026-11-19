@@ -23,9 +23,10 @@ function registerCopilotAuthRoutes(app, deps) {
 
   app.put('/api/copilot/settings', wrap(async (req, res) => {
     const body = req.body || {};
+    const approvalMode = body.approvalMode === undefined ? store.settings.approvalMode : body.approvalMode;
     if (!SETTINGS_LANGUAGES.has(body.language) || !SETTINGS_VERBOSITIES.has(body.verbosity) ||
-        typeof body.instructions !== 'string') {
-      throw new HttpError(400, 'pengaturan bahasa, detail jawaban, atau instruksi tidak valid');
+        typeof body.instructions !== 'string' || !['manual', 'readOnly'].includes(approvalMode)) {
+      throw new HttpError(400, 'pengaturan bahasa, detail jawaban, instruksi, atau mode persetujuan tidak valid');
     }
     if (body.instructions.length > MAX_CUSTOM_INSTRUCTIONS) {
       throw new HttpError(413, 'instruksi tambahan terlalu panjang (maks 12000 karakter)');
@@ -33,7 +34,8 @@ function registerCopilotAuthRoutes(app, deps) {
     const next = {
       language: body.language,
       verbosity: body.verbosity,
-      instructions: body.instructions.trim()
+      instructions: body.instructions.trim(),
+      approvalMode
     };
     const unchanged = Object.keys(DEFAULT_SETTINGS).every(key => store.settings[key] === next[key]);
     if (unchanged) {

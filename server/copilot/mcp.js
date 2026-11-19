@@ -76,6 +76,7 @@ function normalizeMcpServers(value) {
     const tools = Array.isArray(server.tools) ? server.tools.slice(0, MAX_MCP_TOOLS).map(tool => ({
       name: typeof tool.name === 'string' ? tool.name.slice(0, 256) : '',
       description: typeof tool.description === 'string' ? tool.description.slice(0, 2000) : '',
+      readOnlyHint: tool.readOnlyHint === true,
       requireApproval: tool.requireApproval !== false
     })).filter(tool => tool.name) : [];
     return {
@@ -95,6 +96,7 @@ function publicMcpServer(server) {
     tools: server.tools.map(tool => ({
       name: tool.name,
       description: tool.description,
+      readOnlyHint: tool.readOnlyHint === true,
       requireApproval: tool.requireApproval
     })),
     status: server.status,
@@ -163,7 +165,8 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
     if (!server) {
       return Promise.resolve({ kind: 'reject', feedback: 'Server MCP tidak lagi terpasang.' });
     }
-    if (tool && !tool.requireApproval && request.readOnly === true) {
+    const approvalMode = store.settings && store.settings.approvalMode || 'manual';
+    if (approvalMode === 'readOnly' && tool && !tool.requireApproval && request.readOnly === true) {
       return Promise.resolve({ kind: 'approve-once' });
     }
     const id = request.toolCallId || crypto.randomBytes(12).toString('hex');
@@ -173,6 +176,9 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
       serverName: server.name,
       toolName: request.toolName,
       title: request.toolTitle || request.toolName,
+      readOnly: request.readOnly === true,
+      canRememberReadOnly: request.readOnly === true,
+      approvalMode,
       args
     });
     return new Promise(resolve => {
@@ -185,10 +191,17 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
       approvals.set(id, {
         chatId: chat.id,
         kind: 'mcp',
+        canRememberReadOnly: request.readOnly === true,
         resolve(approved, rememberReadOnly = false) {
           clearTimeout(timer);
           approvals.delete(id);
           if (approved && rememberReadOnly) {
+            if (request.readOnly !== true) {
+              const reason = 'Izin otomatis hanya tersedia untuk panggilan read-only.';
+              finish({ kind: 'reject', feedback: reason });
+              emit(chat, 'approval_result', { id, approved: false, reason });
+              return;
+            }
             const currentServer = store.mcpServers.find(item => item.name === server.name);
             const currentTool = currentServer && currentServer.tools.find(item => item.name === request.toolName);
             if (!currentTool) {
@@ -196,10 +209,13 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
               return;
             }
             const previous = currentTool.requireApproval;
+            const previousMode = store.settings && store.settings.approvalMode;
             currentTool.requireApproval = false;
+            if (store.settings) store.settings.approvalMode = 'readOnly';
             try { saveStore(); }
             catch (error) {
               currentTool.requireApproval = previous;
+              if (store.settings) store.settings.approvalMode = previousMode || 'manual';
               const reason = 'Pengaturan persetujuan MCP gagal disimpan.';
               finish({ kind: 'reject', feedback: reason });
               emit(chat, 'approval_result', { id, approved: false, reason });
@@ -231,6 +247,7 @@ async function discoverMcpTools(copilot, server) {
     return result.tools.slice(0, MAX_MCP_TOOLS).map(tool => ({
       name: String(tool.name).slice(0, 256),
       description: typeof tool.description === 'string' ? tool.description.slice(0, 2000) : '',
+      readOnlyHint: !!(tool.annotations && tool.annotations.readOnlyHint),
       requireApproval: true
     }));
   } finally {

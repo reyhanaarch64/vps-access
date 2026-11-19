@@ -226,6 +226,9 @@ function registerCopilotChatRoutes(app, deps) {
     if (body.rememberReadOnly && (!body.approve || pending.kind !== 'mcp')) {
       throw new HttpError(400, 'izin tersimpan hanya tersedia untuk pemanggilan MCP yang disetujui');
     }
+    if (body.rememberReadOnly && pending.canRememberReadOnly !== true) {
+      throw new HttpError(400, 'izin otomatis hanya tersedia untuk panggilan read-only');
+    }
     pending.resolve(body.approve, body.rememberReadOnly === true);
     emit(chat, 'approval_result', { id: req.params.approvalId, approved: body.approve });
     res.json({ ok: true });

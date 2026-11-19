@@ -159,10 +159,13 @@ function registerCopilotMcpRoutes(app, deps) {
       if (body.allowAllReadOnly === true) {
         await invalidateSessions();
         const previous = server.tools.map(tool => tool.requireApproval);
+        const previousMode = store.settings.approvalMode;
         server.tools.forEach(tool => { tool.requireApproval = false; });
+        store.settings.approvalMode = 'readOnly';
         try { saveStore(); }
         catch (error) {
           server.tools.forEach((tool, index) => { tool.requireApproval = previous[index]; });
+          store.settings.approvalMode = previousMode;
           throw error;
         }
         res.json({ ok: true, updated: server.tools.length, readOnlyOnly: true });
@@ -176,10 +179,13 @@ function registerCopilotMcpRoutes(app, deps) {
       if (!tool) throw new HttpError(404, 'tool MCP tidak ditemukan; sambungkan ulang server untuk memperbarui daftar tools');
       await invalidateSessions();
       const previous = tool.requireApproval;
+      const previousMode = store.settings.approvalMode;
       tool.requireApproval = requireApproval;
+      if (!requireApproval) store.settings.approvalMode = 'readOnly';
       try { saveStore(); }
       catch (error) {
         tool.requireApproval = previous;
+        store.settings.approvalMode = previousMode;
         throw error;
       }
       res.json({ ok: true, requireApproval });

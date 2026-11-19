@@ -273,13 +273,14 @@ function renderDetail(server) {
       const row = h('div', 'copilot-mcp-tool');
       const detail = h('div', 'copilot-mcp-tool-info');
       detail.append(h('strong', null, tool.name));
+      detail.append(h('small', null, tool.readOnlyHint ? 'SDK read-only hint' : 'Tanpa SDK read-only hint'));
       if (tool.description) detail.append(h('small', null, tool.description));
       const button = h('button', 'copilot-mcp-policy' + (tool.requireApproval ? '' : ' auto'),
         tool.requireApproval ? 'Selalu tanyakan' : 'Izinkan panggilan read-only');
       button.type = 'button';
       button.title = tool.requireApproval
         ? 'Minta persetujuan setiap kali tool digunakan'
-        : 'Lewati persetujuan hanya jika runtime secara eksplisit menandai panggilan sebagai read-only';
+        : 'Mengaktifkan mode auto read-only. Persetujuan dilewati hanya jika runtime secara eksplisit menandai panggilan sebagai read-only';
       button.onclick = () => updateToolPolicy(server, tool, button);
       row.append(detail, button);
       tools.append(row);

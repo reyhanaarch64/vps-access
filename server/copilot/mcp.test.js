@@ -77,7 +77,8 @@ test('MCP approval is per invocation or saved per tool and auto-approval require
         { name: 'search', requireApproval: true },
         { name: 'lookup', requireApproval: false }
       ]
-    }]
+    }],
+    settings: { approvalMode: 'manual' }
   };
   const approvals = new Map();
   let saved = 0;
@@ -103,15 +104,32 @@ test('MCP approval is per invocation or saved per tool and auto-approval require
   assert.deepEqual(await pending, { kind: 'approve-once', approvedInteractively: true });
 
   const remembered = handler(chat, {
-    kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search', toolCallId: 'call-remember'
+    kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search',
+    toolCallId: 'call-remember', readOnly: true
   });
   approvals.get('call-remember').resolve(true, true);
   assert.deepEqual(await remembered, { kind: 'approve-once', approvedInteractively: true });
   assert.equal(store.mcpServers[0].tools[0].requireApproval, false);
+  assert.equal(store.settings.approvalMode, 'readOnly');
   assert.equal(saved, 1);
   assert.deepEqual(await handler(chat, {
     kind: 'mcp', serverName: 'docs', toolName: 'search', toolTitle: 'Search', readOnly: true
   }), { kind: 'approve-once' });
+
+  const savedToolNotReadOnly = handler(chat, {
+    kind: 'mcp', serverName: 'docs', toolName: 'lookup', toolTitle: 'Lookup', toolCallId: 'call-not-read-only'
+  });
+  assert.equal(events.at(-1)[1], 'mcp_approval_required');
+  approvals.get('call-not-read-only').resolve(true);
+  assert.deepEqual(await savedToolNotReadOnly, { kind: 'approve-once', approvedInteractively: true });
+
+  const cannotRemember = handler(chat, {
+    kind: 'mcp', serverName: 'docs', toolName: 'lookup', toolTitle: 'Lookup', toolCallId: 'call-bad-remember'
+  });
+  approvals.get('call-bad-remember').resolve(true, true);
+  assert.deepEqual(await cannotRemember, {
+    kind: 'reject', feedback: 'Izin otomatis hanya tersedia untuk panggilan read-only.'
+  });
 
   const mutating = handler(chat, {
     kind: 'mcp',
@@ -145,7 +163,7 @@ test('discovers tools using a temporary remote MCP session', async () => {
           tools: { initializeAndValidate: async () => ({}) },
           mcp: { listTools: async ({ serverName }) => {
             assert.equal(serverName, 'docs');
-            return { tools: [{ name: 'search', description: 'Find documentation' }] };
+            return { tools: [{ name: 'search', description: 'Find documentation', annotations: { readOnlyHint: true } }] };
           } }
         },
         disconnect: async () => { disconnected = true; }
@@ -162,6 +180,7 @@ test('discovers tools using a temporary remote MCP session', async () => {
   assert.deepEqual(tools, [{
     name: 'search',
     description: 'Find documentation',
+    readOnlyHint: true,
     requireApproval: true
   }]);
   assert.equal(disconnected, true);
@@ -176,7 +195,7 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
     put: (path, handler) => routes.set('PUT ' + path, handler),
     delete: (path, handler) => routes.set('DELETE ' + path, handler)
   };
-  const store = { chats: [], mcpServers: [] };
+  const store = { chats: [], mcpServers: [], settings: { approvalMode: 'manual' } };
   let persisted = 0;
   let invalidated = 0;
   let activeConfigChanges = 0;
@@ -230,6 +249,7 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
     params: { name: 'docs' }, body: { toolName: 'search', requireApproval: false }
   }, changed);
   assert.equal(store.mcpServers[0].tools[0].requireApproval, false);
+  assert.equal(store.settings.approvalMode, 'readOnly');
   assert.equal(invalidated, 2);
   assert.equal(persisted, 2);
   assert.equal(activeConfigChanges, 0);

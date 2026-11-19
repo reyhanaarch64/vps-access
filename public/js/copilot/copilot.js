@@ -131,26 +131,65 @@ function clearCopilotTyping() {
 function copilotActivity(id, label) {
   let node = id && CP.activities.get(id);
   if (node) {
-    if (label) $('.copilot-activity-title', node).textContent = label;
+    if (label) {
+      $('.copilot-command-state', node).textContent = label;
+      $('.copilot-command-inline', node).textContent = '';
+      CP.commandStates.set(id, label);
+      updateCopilotWorkSummary();
+    }
     return node;
   }
-  node = h('div', 'copilot-activity');
-  node.append(h('div', 'copilot-activity-title', label || 'Aktivitas Copilot'));
-  const details = h('pre', 'copilot-activity-details');
-  node.append(details);
-  $('#copilotMessages').append(node);
-  if (id) CP.activities.set(id, node);
+  node = h('details', 'copilot-command-drawer copilot-tool-drawer');
+  const summary = h('summary', 'copilot-command-summary');
+  summary.append(ic('extension'));
+  summary.append(h('span', 'copilot-command-state', label || 'Aktivitas Copilot'));
+  summary.append(h('code', 'copilot-command-inline'));
+  summary.append(ic('expand_more', 'copilot-command-chevron'));
+  const body = h('div', 'copilot-command-body');
+  body.append(h('div', 'copilot-command-meta'));
+  body.append(h('pre', 'copilot-activity-details copilot-tool-args'));
+  body.append(h('div', 'copilot-tool-result'));
+  node.append(summary, body);
+  copilotWorkDrawer();
+  CP.workList.append(node);
+  if (id) {
+    CP.activities.set(id, node);
+    node.dataset.activityId = id;
+  }
+  if (label) {
+    CP.commandStates.set(id, label);
+    updateCopilotWorkSummary();
+  }
   copilotScroll();
   return node;
 }
 function copilotActivityText(node) {
   return $('.copilot-activity-details', node);
 }
+function renderCopilotToolResult(node, result, error) {
+  const box = $('.copilot-tool-result', node);
+  if (!box) return;
+  box.replaceChildren();
+  for (const block of (result && result.contents || [])) {
+    if (block.type === 'text' && block.text) {
+      box.append(h('pre', 'copilot-tool-result-text', block.text));
+    } else if (block.type === 'image' && block.data && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data) &&
+        /^image\/(?:png|jpeg|gif|webp)$/i.test(block.mimeType || '')) {
+      const image = h('img', 'copilot-tool-result-image');
+      image.alt = 'Gambar dari hasil tool';
+      image.loading = 'lazy';
+      image.src = 'data:' + block.mimeType + ';base64,' + block.data;
+      box.append(image);
+    }
+  }
+  if (error) box.append(h('pre', 'copilot-tool-result-error', error));
+  if (!box.childNodes.length) box.append(h('div', 'copilot-note', 'Tool selesai tanpa hasil yang bisa ditampilkan.'));
+}
 function copilotWorkDrawer() {
   if (CP.workDrawer && CP.workDrawer.isConnected) return CP.workDrawer;
   const drawer = h('details', 'copilot-work-drawer');
   const summary = h('summary', 'copilot-work-summary');
-  summary.append(ic('terminal'), h('strong', 'copilot-work-title', 'Aktivitas Copilot'));
+  summary.append(ic('bolt'), h('strong', 'copilot-work-title', 'Aktivitas Copilot'));
   summary.append(h('span', 'copilot-work-count'));
   summary.append(ic('expand_more', 'copilot-work-chevron'));
   const list = h('div', 'copilot-work-items');
@@ -171,9 +210,9 @@ function updateCopilotWorkSummary() {
   ).length;
   const failed = states.some(state => state === 'Gagal' || /^Kode [^0]/.test(state));
   $('.copilot-work-title', CP.workDrawer).textContent = running
-    ? 'Copilot menjalankan perintah'
-    : (failed ? 'Copilot menyelesaikan perintah dengan error' : 'Copilot menyelesaikan perintah');
-  $('.copilot-work-count', CP.workDrawer).textContent = states.length + ' perintah';
+    ? 'Copilot sedang bekerja'
+    : (failed ? 'Copilot menyelesaikan aktivitas dengan error' : 'Copilot menyelesaikan aktivitas');
+  $('.copilot-work-count', CP.workDrawer).textContent = states.length + ' aktivitas';
 }
 function copilotCommandActivity(id, label, command, cwd) {
   let node = id && CP.activities.get(id);
@@ -264,10 +303,10 @@ function renderCopilotHistory(chat) {
       appendCopilotCommandOutput(node, a.output || '');
       if (a.error) appendCopilotCommandOutput(node, '\n' + a.error);
     } else {
-      const node = copilotActivity(null, 'Tool • ' + (a.name || 'aktivitas'));
-      const details = copilotActivityText(node);
-      if (a.output) details.textContent += a.output;
-      if (a.error) details.textContent += '\n' + a.error;
+      const node = copilotActivity(a.id, a.success ? 'Selesai' : 'Gagal');
+      $('.copilot-command-inline', node).textContent = a.name || 'MCP tool';
+      renderCopilotToolResult(node, a.result || { contents: [{ type: 'text', text: a.output || '' }] }, a.error);
+      if (!a.success) node.classList.add('failed');
     }
   });
   if (!(chat.messages || []).length && !(chat.activities || []).length) {
@@ -310,7 +349,7 @@ async function openCopilotSettings() {
     const settings = result.settings;
     const form = h('div', 'copilot-settings-form');
     const hint = h('div', 'copilot-settings-hint',
-      'Preferensi berlaku untuk semua chat Copilot. Batas scope dan konfirmasi command tetap mengikuti pengaturan panel.');
+      'Mode auto hanya melewati konfirmasi untuk tools MCP yang runtime tandai read-only dan sudah diizinkan. Command shell dan operasi mutating/unknown tetap meminta izin.');
     const selectField = (label, current, options) => {
       const field = h('label', 'copilot-setting-field');
       field.append(h('span', 'copilot-setting-label', label));
@@ -334,6 +373,10 @@ async function openCopilotSettings() {
       ['balanced', 'Seimbang'],
       ['detailed', 'Rinci']
     ]);
+    const approvalMode = selectField('Mode persetujuan MCP', settings.approvalMode || 'manual', [
+      ['manual', 'Manual · selalu minta izin'],
+      ['readOnly', 'Auto read-only · tools yang diizinkan saja']
+    ]);
     const customLabel = h('label', 'copilot-setting-field');
     customLabel.append(h('span', 'copilot-setting-label', 'Prompt tambahan (system prompt)'));
     const instructions = h('textarea', 'copilot-setting-instructions');
@@ -344,7 +387,7 @@ async function openCopilotSettings() {
     customLabel.append(instructions);
     const save = h('button', 'btn copilot-settings-save', 'Simpan pengaturan');
     save.type = 'button';
-    form.append(hint, language.field, verbosity.field, customLabel, save);
+    form.append(hint, language.field, verbosity.field, approvalMode.field, customLabel, save);
     sheet('Pengaturan Copilot', [{ node: form }]);
     save.onclick = async () => {
       save.disabled = true;
@@ -352,7 +395,8 @@ async function openCopilotSettings() {
         const updated = await api('PUT', '/copilot/settings', {
           language: language.select.value,
           verbosity: verbosity.select.value,
-          instructions: instructions.value
+          instructions: instructions.value,
+          approvalMode: approvalMode.select.value
         });
         CP.settings = updated.settings;
         closeOv();
@@ -555,21 +599,25 @@ function handleCopilotEvent(event) {
       const args = data.args || {};
       copilotCommandActivity(data.id, 'Menyiapkan command', args.command || args.action || data.name, args.cwd);
     } else {
-      const node = copilotActivity(data.id, 'Tool • ' + data.name);
+      const node = copilotActivity(data.id, 'Berjalan');
       copilotActivityText(node).textContent = JSON.stringify(data.args || {}, null, 2);
+      $('.copilot-command-inline', node).textContent = data.name || 'MCP tool';
     }
   } else if (event.type === 'tool_complete') {
     const node = CP.activities.get(data.id) || copilotActivity(data.id);
-    if (node.classList.contains('copilot-command-drawer')) {
+    if (node.classList.contains('copilot-tool-drawer')) {
+      node.classList.toggle('failed', !data.success);
+      $('.copilot-command-state', node).textContent = data.success ? 'Selesai' : 'Gagal';
+      renderCopilotToolResult(node, data.result, data.error);
+      CP.commandStates.set(data.id, data.success ? 'Selesai' : 'Gagal');
+      updateCopilotWorkSummary();
+    } else if (node.classList.contains('copilot-command-drawer')) {
       if (!data.success) node.classList.add('failed');
       if (data.error) appendCopilotCommandOutput(node, '\n' + data.error);
-    } else {
-      node.classList.toggle('failed', !data.success);
-      const details = copilotActivityText(node);
-      if (data.error) details.textContent += '\n' + data.error;
     }
   } else if (event.type === 'open_file') {
     const node = copilotActivity(data.id, 'File siap dibuka di editor');
+    $('.copilot-command-inline', node).textContent = 'File';
     copilotActivityText(node).textContent = data.path || '';
     const actions = h('div', 'copilot-approval-actions');
     const button = h('button', 'btn', 'Buka di editor');
@@ -648,10 +696,7 @@ function handleCopilotEvent(event) {
     if (node && node.classList.contains('copilot-command-drawer')) {
       $('.copilot-command-state', node).textContent = data.approved ? 'Disetujui' : 'Ditolak';
     } else if (node) {
-      const isMcp = node.dataset.mcpApproval === '1';
-      $('.copilot-activity-title', node).textContent = data.approved
-        ? (isMcp ? 'MCP tool disetujui' : 'Command disetujui')
-        : (isMcp ? 'MCP tool ditolak' : 'Command ditolak');
+      $('.copilot-command-state', node).textContent = data.approved ? 'Disetujui' : 'Ditolak';
     }
     if (actions) actions.replaceChildren(h('span', 'copilot-note', (data.approved ? 'Disetujui' : 'Ditolak') + (data.reason ? ' • ' + data.reason : '')));
   } else if (event.type === 'error' || event.type === 'storage_error') {
@@ -674,8 +719,9 @@ function showMcpApproval(data, chatId) {
   const target = h('div', 'copilot-mcp-approval-target');
   target.append(h('strong', null, data.serverName || 'MCP'), h('span', null, data.title || data.toolName || 'Tool'));
   const args = h('pre', 'copilot-mcp-approval-args', JSON.stringify(data.args || {}, null, 2));
-  const note = h('p', 'copilot-mcp-approval-note',
-    'Izinkan sekali hanya untuk panggilan ini. Izin tersimpan berlaku untuk tool ini hanya jika runtime menandai panggilan berikutnya sebagai read-only; panggilan mutating atau unknown tetap meminta persetujuan.');
+  const note = h('p', 'copilot-mcp-approval-note', data.readOnly
+    ? 'Tool ini ditandai read-only oleh runtime. Opsi izin otomatis hanya berlaku untuk panggilan read-only tool ini; panggilan mutating atau unknown tetap meminta izin.'
+    : 'Panggilan ini tidak ditandai read-only oleh runtime, jadi izin hanya berlaku sekali. Panggilan mutating atau unknown selalu perlu persetujuan.');
   const actions = h('div', 'copilot-mcp-approval-actions');
   const entry = { overlay, done: false, chatId };
   const submit = async (approve, rememberReadOnly) => {
@@ -697,7 +743,9 @@ function showMcpApproval(data, chatId) {
   };
   [
     { label: 'Izinkan sekali', approve: true, remember: false, cls: 'copilot-mcp-approval-once' },
-    { label: 'Izinkan & jangan tanya lagi', approve: true, remember: true, cls: 'copilot-mcp-approval-always' },
+    ...(data.canRememberReadOnly ? [
+      { label: 'Izinkan otomatis untuk read-only', approve: true, remember: true, cls: 'copilot-mcp-approval-always' }
+    ] : []),
     { label: 'Tolak', approve: false, remember: false, cls: 'copilot-mcp-approval-reject' }
   ].forEach(action => {
     const button = h('button', action.cls, action.label);

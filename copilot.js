@@ -46,15 +46,49 @@ const SAFE_COMMANDS = {
 const DEFAULT_SETTINGS = Object.freeze({
   language: 'auto',
   verbosity: 'balanced',
-  instructions: ''
+  instructions: '',
+  approvalMode: 'manual'
 });
 const SETTINGS_LANGUAGES = new Set(['auto', 'id', 'en']);
 const SETTINGS_VERBOSITIES = new Set(['concise', 'balanced', 'detailed']);
+const APPROVAL_MODES = new Set(['manual', 'readOnly']);
+const MAX_TOOL_RESULT_TEXT = 16000;
+const MAX_TOOL_IMAGE_BYTES = 192 * 1024;
+const MAX_TOOL_EVENT_BYTES = 4 * 1024 * 1024;
 
 function failure(status, message) {
   const error = new Error(message);
   error.status = status;
   return error;
+}
+
+function toolResultForUi(result) {
+  const contents = [];
+  let text = '';
+  let imageIncluded = false;
+  const blocks = Array.isArray(result && result.contents) ? result.contents : [];
+  for (const block of blocks.slice(0, 20)) {
+    if (block && block.type === 'text' && typeof block.text === 'string') {
+      const remaining = MAX_TOOL_RESULT_TEXT - text.length;
+      if (remaining > 0) {
+        const value = block.text.slice(0, remaining);
+        text += value;
+        contents.push({ type: 'text', text: value });
+      }
+    } else if (!imageIncluded && block && block.type === 'image' &&
+        typeof block.data === 'string' && /^image\/(?:png|jpeg|gif|webp)$/i.test(block.mimeType || '') &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(block.data) &&
+        Buffer.from(block.data, 'base64').length <= MAX_TOOL_IMAGE_BYTES) {
+      contents.push({ type: 'image', mimeType: block.mimeType, data: block.data });
+      imageIncluded = true;
+    }
+  }
+  if (!contents.length && typeof (result && result.content) === 'string') {
+    text = result.content.slice(0, MAX_TOOL_RESULT_TEXT);
+    contents.push({ type: 'text', text });
+  }
+  if (text.length >= MAX_TOOL_RESULT_TEXT) text += '\n[hasil dipotong untuk tampilan]';
+  return { text, contents };
 }
 
 function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName, dropPublicUnder }) {
@@ -96,6 +130,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     chat.editorMode = null;
     chat.events = [];
     chat.eventSeq = 0;
+    chat.eventBytes = 0;
     chat.liveAssistant = '';
   }
   if (recoveredCommand) saveStore();
@@ -139,7 +174,8 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       verbosity: SETTINGS_VERBOSITIES.has(settings.verbosity) ? settings.verbosity : DEFAULT_SETTINGS.verbosity,
       instructions: typeof settings.instructions === 'string'
         ? settings.instructions.slice(0, MAX_CUSTOM_INSTRUCTIONS)
-        : DEFAULT_SETTINGS.instructions
+        : DEFAULT_SETTINGS.instructions,
+      approvalMode: APPROVAL_MODES.has(settings.approvalMode) ? settings.approvalMode : DEFAULT_SETTINGS.approvalMode
     };
   }
 
@@ -200,7 +236,12 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
   function emit(chat, type, data) {
     const event = { seq: ++chat.eventSeq, type, data, at: Date.now() };
     chat.events.push(event);
-    if (chat.events.length > 500) chat.events.splice(0, chat.events.length - 500);
+    chat.eventBytes = (chat.eventBytes || 0) + Buffer.byteLength(JSON.stringify(event));
+    while (chat.events.length > 500 || chat.eventBytes > MAX_TOOL_EVENT_BYTES) {
+      const removed = chat.events.shift();
+      if (!removed) break;
+      chat.eventBytes -= Buffer.byteLength(JSON.stringify(removed));
+    }
   }
 
   function emitEditor(job, type, data) {
@@ -376,6 +417,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
 
   function attachSession(chat, session) {
     sessions.set(chat.id, session);
+    const toolCalls = new Map();
     session.on('assistant.message_delta', event => {
       const text = event.data && event.data.deltaContent;
       if (!text) return;
@@ -399,6 +441,12 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     });
     session.on('tool.execution_start', event => {
       const data = event.data || {};
+      if (data.toolCallId) {
+        toolCalls.set(data.toolCallId, {
+          name: data.toolName || 'tool',
+          startedAt: Date.now()
+        });
+      }
       emit(chat, 'tool_start', {
         id: data.toolCallId || crypto.randomBytes(6).toString('hex'),
         name: data.toolName || 'tool',
@@ -407,10 +455,61 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
     });
     session.on('tool.execution_complete', event => {
       const data = event.data || {};
+      const call = toolCalls.get(data.toolCallId);
+      if (data.toolCallId) toolCalls.delete(data.toolCallId);
+      const result = toolResultForUi(data.result);
+      const redactToolText = text => {
+        let safe = text;
+        for (const server of store.mcpServers) {
+          for (const secret of Object.values(server.headers)) {
+            if (secret) safe = safe.split(secret).join('[disamarkan]');
+          }
+        }
+        return safe;
+      };
+      result.contents = result.contents.map(block => block.type === 'text'
+        ? { ...block, text: redactToolText(block.text) }
+        : block);
+      result.text = result.contents.filter(block => block.type === 'text').map(block => block.text).join('\n');
+      const errorText = data.error
+        ? String(typeof data.error === 'object' ? data.error.message || 'tool gagal' : data.error).slice(0, 1000)
+        : '';
+      const endedAt = Date.now();
+      if (call && call.name !== 'run_command' && call.name !== 'run_safe_command') {
+        const activity = {
+          kind: 'tool',
+          id: data.toolCallId,
+          name: call.name,
+          startedAt: call.startedAt,
+          endedAt,
+          success: !!data.success,
+          output: result.text.slice(0, 8000),
+          result: { contents: result.contents },
+          error: redactToolText(errorText)
+        };
+        chat.activities.push(activity);
+        const toolActivities = chat.activities.filter(item => item.kind === 'tool');
+        const imageActivities = toolActivities.filter(item =>
+          item.result && item.result.contents.some(block => block.type === 'image')
+        );
+        for (const oldActivity of imageActivities.slice(0, -2)) {
+          if (oldActivity.result) {
+            oldActivity.result.contents = oldActivity.result.contents.filter(block => block.type === 'text');
+          }
+        }
+        chat.activities = chat.activities.slice(-1000);
+        chat.updatedAt = endedAt;
+        try { saveStore(); }
+        catch (error) {
+          console.error('[copilot] gagal menyimpan hasil tool', error);
+          emit(chat, 'storage_error', { message: 'Hasil tool diterima tetapi gagal disimpan.' });
+        }
+      }
       emit(chat, 'tool_complete', {
         id: data.toolCallId,
         success: !!data.success,
-        error: data.error ? String(data.error).slice(0, 1000) : ''
+        error: redactToolText(errorText),
+        result
       });
     });
     session.on('session.mcp_server_status_changed', event => {
@@ -494,6 +593,7 @@ function createCopilotApi(app, { wrap, HttpError, guard, scope, block, validName
       running: false,
       events: [],
       eventSeq: 0,
+      eventBytes: 0,
       liveAssistant: ''
     };
     await getSession(chat);
