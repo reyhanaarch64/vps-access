@@ -267,10 +267,12 @@ async function opPaste() {
   if (c.mode === 'unzip') {
     const r = await run(() => api('POST', '/unzip', { paths: c.from, to: S.path, subfolder: true }));
     if (!r) return;
-    report(r, 'diekstrak');
-    const left = c.from.filter(p => r.failed.some(f => f.path === p));
-    S.clip = left.length ? { mode: 'unzip', from: left } : null;
-    await reload();
+    const job = await pollArchiveJob(r.id, 'Mengekstrak arsip');
+    if (job) {
+      const left = c.from.filter(p => (job.failed || []).some(f => f.path === p));
+      S.clip = left.length ? { mode: 'unzip', from: left } : null;
+      render();
+    }
     return;
   }
   const r = await run(() => api('POST', c.mode === 'move' ? '/move' : '/copy', { from: c.from, to: S.path }));
@@ -286,6 +288,8 @@ async function opNewFolder() {
   const n = await promptD('Folder baru', null, 'Folder baru', 'Buat');
   if (!n) return;
   if (n.includes('/')) { toast('Nama tidak boleh mengandung /', 'err'); return; }
+  if (n === '.' || n === '..') { toast('Nama folder tidak valid', 'err'); return; }
+  if (getItem(n)) { toast('Nama itu sudah dipakai', 'err'); return; }
   const r = await run(() => api('POST', '/mkdir', { path: full(n) }));
   if (!r) return;
   report(r, 'dibuat');
@@ -308,8 +312,7 @@ async function opZip(names) {
   const r = await run(() => api('POST', '/zip', { paths: names.map(full), out: join(S.path, n) }));
   if (!r) return;
   exitSelect();
-  toast('Arsip dibuat: ' + baseOf(r.path));
-  await reload();
+  await pollArchiveJob(r.id, 'Membuat arsip');
 }
 async function opUnzip(names) {
   const choice = await dialog({
@@ -334,8 +337,7 @@ async function opUnzip(names) {
   }
   const r = await run(() => api('POST', '/unzip', { paths: names.map(full) }));
   if (!r) return;
-  report(r, 'diekstrak');
-  await reload();
+  await pollArchiveJob(r.id, 'Mengekstrak ' + (names.length === 1 ? names[0] : names.length + ' arsip'));
 }
 async function opDownload(name) {
   const t = await run(() => api('POST', '/ticket', { path: full(name) }));
@@ -425,6 +427,7 @@ function selMore() {
 }
 
 function pickUpload() {
+  if (S.uploading) return;
   const inp = $('#fileInp');
   inp.value = '';
   inp.click();
@@ -440,10 +443,39 @@ function progressDialog(title, onCancel) {
   dialog({ title, extra, cancelVal: null, buttons: [{ label: 'Batal', val: null, cls: 'red' }] }).then(() => { if (!done) onCancel(); });
   return {
     set(p) { fill.style.width = Math.round(p * 100) + '%'; pct.textContent = Math.round(p * 100) + '%'; },
+    setText(p, text) {
+      fill.style.width = Math.round(p * 100) + '%';
+      pct.textContent = Math.round(p * 100) + '% — ' + text;
+    },
     close() { if (!done) { done = true; closeOv(); } }
   };
 }
+async function pollArchiveJob(id, title) {
+  let cancelled = false;
+  const ui = progressDialog(title, () => { cancelled = true; });
+  while (!cancelled) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    let job;
+    try {
+      job = await api('GET', '/archive/' + encodeURIComponent(id));
+    } catch (e) {
+      ui.close();
+      toast(e.message || 'Tidak bisa memantau ekstraksi', 'err');
+      return null;
+    }
+    ui.setText((Number(job.progress) || 0) / 100, job.stage || 'Memproses arsip');
+    if (!job.running) {
+      ui.close();
+      const r = { ok: job.ok || [], failed: job.failed || [] };
+      report(r, 'diekstrak');
+      await reload();
+      return job;
+    }
+  }
+  return null;
+}
 async function startUpload(files) {
+  if (S.uploading) return;
   const have = new Set(S.items.map(i => i.name));
   const dup = files.filter(f => have.has(f.name));
   let overwrite = false;
@@ -457,21 +489,44 @@ async function startUpload(files) {
     else files = files.filter(f => !have.has(f.name));
     if (!files.length) return;
   }
+  S.uploading = true;
   const xhr = new XMLHttpRequest();
   const ui = progressDialog('Mengunggah ' + files.length + ' file', () => xhr.abort());
   xhr.open('POST', '/api/upload?path=' + enc(S.path) + (overwrite ? '&overwrite=1' : ''));
   xhr.setRequestHeader('Authorization', 'Bearer ' + S.token);
-  xhr.upload.onprogress = e => { if (e.lengthComputable) ui.set(e.loaded / e.total); };
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    if (e.loaded >= e.total) ui.setText(1, 'menunggu server menyimpan file…');
+    else ui.set(e.loaded / e.total);
+  };
   xhr.onload = () => {
     ui.close();
+    S.uploading = false;
     let r = null;
     try { r = JSON.parse(xhr.responseText); } catch (e) { /* abaikan */ }
     if (xhr.status === 401) { doLogout('Sesi habis, masuk lagi'); return; }
-    if (xhr.status >= 400 || !r) toast((r && r.error) || 'Upload gagal', 'err');
+    if (xhr.status >= 400 || !r) toast((r && r.error) || 'Upload gagal (HTTP ' + xhr.status + ')', 'err');
     else report(r, 'diunggah');
     setTimeout(reload, 350);
   };
-  xhr.onerror = () => { ui.close(); toast('Upload gagal, koneksi putus', 'err'); };
+  xhr.onerror = () => {
+    ui.close();
+    S.uploading = false;
+    toast('Koneksi upload terputus; server mungkin sudah menerima sebagian file. Daftar sedang diperbarui.', 'err');
+    reload();
+  };
+  xhr.onabort = () => {
+    ui.close();
+    S.uploading = false;
+    toast('Upload dibatalkan. Daftar file sedang diperbarui.', 'err');
+    reload();
+  };
+  xhr.ontimeout = () => {
+    ui.close();
+    S.uploading = false;
+    toast('Waktu tunggu upload habis; cek folder sebelum mencoba lagi.', 'err');
+    reload();
+  };
   const fd = new FormData();
   files.forEach(f => fd.append('files', f, f.name));
   xhr.send(fd);

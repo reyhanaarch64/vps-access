@@ -25,12 +25,207 @@ function setView(view) {
 }
 
 const CP = {
-  chats: [], active: LS.get('vpsacc_copilot_active', null), after: 0, replayUntil: 0, pollTimer: null, polling: false, loaded: false,
+  chats: [], active: LS.get('vpsacc_copilot_active', null), after: 0, replayUntil: 0, replayAssistantThroughSeq: 0, pollTimer: null, polling: false, loaded: false, chatLoadSeq: 0,
   assistantNode: null, assistantText: '', assistantSegment: null, activities: new Map(), workDrawer: null, workList: null, commandStates: new Map(),
-  mcpApprovals: new Map(), assistantMessageIds: new Set(), visualizations: new Set(), busy: false, authenticated: false,
+  mcpApprovals: new Map(), assistantMessageIds: new Set(), visualizations: new Set(), webSearches: new Set(), busy: false, authenticated: false,
+  mentionServers: [], mentionServersAt: 0, mentionServersPromise: null,
+  mentionChoices: [], mentionChoiceIndex: 0, mentionToken: null,
   settings: null,
   loginJobId: null, loginAfter: 0, loginOutput: '', loginPollTimer: null, loginPolling: false, loginStarting: false
 };
+let copilotDiagramSeq = 0;
+
+function getCopilotMentionToken() {
+  const input = $('#copilotInput');
+  if (input.selectionStart !== input.selectionEnd) return null;
+  const cursor = input.selectionStart;
+  const before = input.value.slice(0, cursor);
+  const start = before.lastIndexOf('@');
+  if (start < 0 || (start > 0 && /[a-zA-Z0-9._+-]/.test(before[start - 1]))) return null;
+  const value = before.slice(start);
+  if (!value || /\s/.test(value)) return null;
+  let end = cursor;
+  while (end < input.value.length && !/\s/.test(input.value[end])) end++;
+  return { start, end, value };
+}
+
+async function loadCopilotMentionServers() {
+  if (Date.now() - CP.mentionServersAt < 15000) return CP.mentionServers;
+  if (CP.mentionServersPromise) return CP.mentionServersPromise;
+  CP.mentionServersPromise = api('GET', '/copilot/mcp/servers').then(result => {
+    CP.mentionServers = (result.servers || []).map(server => ({
+      name: server.name,
+      tools: Array.isArray(server.tools) ? server.tools.length : 0
+    }));
+    CP.mentionServersAt = Date.now();
+    return CP.mentionServers;
+  }).finally(() => { CP.mentionServersPromise = null; });
+  return CP.mentionServersPromise;
+}
+
+function hideCopilotMentionSuggestions() {
+  const list = $('#copilotMentionList');
+  if (list) {
+    list.hidden = true;
+    list.classList.add('hidden');
+    list.replaceChildren();
+  }
+  const input = $('#copilotInput');
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+  CP.mentionChoices = [];
+  CP.mentionToken = null;
+}
+
+function setCopilotMentionChoice(index) {
+  if (!CP.mentionChoices.length) return;
+  CP.mentionChoiceIndex = (index + CP.mentionChoices.length) % CP.mentionChoices.length;
+  $$('.copilot-mention-option', $('#copilotMentionList')).forEach((option, optionIndex) => {
+    const active = optionIndex === CP.mentionChoiceIndex;
+    option.classList.toggle('active', active);
+    option.setAttribute('aria-selected', String(active));
+  });
+}
+
+function selectCopilotMention(choice) {
+  const input = $('#copilotInput');
+  const token = CP.mentionToken || getCopilotMentionToken();
+  if (!token || !choice) return;
+  const insertion = choice.value + (choice.keepOpen ? '' : ' ');
+  input.value = input.value.slice(0, token.start) + insertion + input.value.slice(token.end);
+  const cursor = token.start + insertion.length;
+  input.focus();
+  input.setSelectionRange(cursor, cursor);
+  hideCopilotMentionSuggestions();
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function renderCopilotMentionSuggestions(choices, error) {
+  const list = $('#copilotMentionList');
+  list.replaceChildren();
+  CP.mentionChoices = choices;
+  CP.mentionChoiceIndex = 0;
+  if (error) list.append(h('div', 'copilot-mention-error', 'Konektor MCP gagal dimuat: ' + error));
+  if (!choices.length && !error) {
+    hideCopilotMentionSuggestions();
+    return;
+  }
+  if (choices.length) {
+    choices.forEach((choice, index) => {
+      const option = h('button', 'copilot-mention-option' + (index === 0 ? ' active' : ''));
+      option.type = 'button';
+      option.id = 'copilotMentionOption' + index;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(index === 0));
+      const title = h('span', 'copilot-mention-option-title');
+      title.append(ic(choice.icon), h('strong', null, choice.label || choice.value));
+      option.append(title, h('small', null, choice.description));
+      option.onmousedown = event => event.preventDefault();
+      option.onclick = () => selectCopilotMention(choice);
+      list.append(option);
+    });
+  }
+  list.hidden = false;
+  list.classList.remove('hidden');
+  $('#copilotInput').setAttribute('aria-expanded', 'true');
+  if (choices.length) $('#copilotInput').setAttribute('aria-activedescendant', 'copilotMentionOption0');
+}
+
+async function handleCopilotMentionInput() {
+  const input = $('#copilotInput');
+  const token = getCopilotMentionToken();
+  if (!token) {
+    hideCopilotMentionSuggestions();
+    return;
+  }
+  const query = token.value.toLowerCase();
+  const choices = [];
+  if ('@memory'.startsWith(query)) {
+    choices.push({
+      value: '@memory',
+      label: '@memory',
+      icon: 'psychology',
+      description: 'paksa Copilot mencari, membaca, atau mengelola memori global'
+    });
+  }
+  if ('@search'.startsWith(query)) {
+    choices.push({
+      value: '@search',
+      label: '@search',
+      icon: 'search',
+      description: 'paksa Copilot mencari web dan mengambil halaman teks'
+    });
+  }
+  if ('@visualize'.startsWith(query)) {
+    choices.push({
+      value: '@visualize',
+      label: '@visualize',
+      icon: 'auto_awesome',
+      description: 'paksa Copilot menyisipkan visualisasi native'
+    });
+  }
+  if ('@mcp'.startsWith(query)) {
+    choices.push({
+      value: '@mcp/',
+      label: 'MCP connector',
+      icon: 'hub',
+      description: 'pilih konektor MCP yang akan dipakai',
+      keepOpen: true
+    });
+  } else if (query.startsWith('@mcp/')) {
+    try {
+      const servers = await loadCopilotMentionServers();
+      const currentToken = getCopilotMentionToken();
+      if (!currentToken || currentToken.value !== token.value) return;
+      const nameQuery = query.slice(5);
+      servers
+        .filter(server => !nameQuery || server.name.toLowerCase().startsWith(nameQuery))
+        .forEach(server => choices.push({
+          value: '@mcp/' + server.name,
+          label: '@mcp/' + server.name,
+          icon: 'hub',
+          description: server.tools + ' tools · paksa penggunaan konektor ini'
+        }));
+    } catch (error) {
+      const currentToken = getCopilotMentionToken();
+      if (currentToken && currentToken.value === token.value) {
+        CP.mentionToken = token;
+        renderCopilotMentionSuggestions(choices, error.message || 'error tidak diketahui');
+      }
+      return;
+    }
+  }
+  if (getCopilotMentionToken()?.value !== token.value) return;
+  CP.mentionToken = token;
+  renderCopilotMentionSuggestions(choices, null);
+}
+
+function handleCopilotMentionKeydown(event) {
+  const list = $('#copilotMentionList');
+  if (!list || list.hidden) return false;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    hideCopilotMentionSuggestions();
+    return true;
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!CP.mentionChoices.length) return false;
+    event.preventDefault();
+    setCopilotMentionChoice(CP.mentionChoiceIndex + (event.key === 'ArrowDown' ? 1 : -1));
+    $('#copilotInput').setAttribute('aria-activedescendant', 'copilotMentionOption' + CP.mentionChoiceIndex);
+    return true;
+  }
+  const desktopEnter = event.key === 'Enter' && !window.matchMedia('(max-width: 680px)').matches;
+  if (event.key === 'Tab' || desktopEnter) {
+    if (!CP.mentionChoices.length) return false;
+    event.preventDefault();
+    selectCopilotMention(CP.mentionChoices[CP.mentionChoiceIndex]);
+    return true;
+  }
+  return false;
+}
 
 function setActiveCopilotChat(id) {
   CP.active = id || null;
@@ -42,12 +237,79 @@ function copilotScroll() {
   const box = $('#copilotMessages');
   box.scrollTop = box.scrollHeight;
 }
-function enhanceCopilotCodeBlocks(body) {
+function copilotDiagramNode(source) {
+  const diagram = h('figure', 'copilot-diagram');
+  const output = h('div', 'copilot-diagram-output');
+  output.setAttribute('role', 'img');
+  output.setAttribute('aria-label', 'Diagram Mermaid');
+  const sourceDetails = h('details', 'copilot-diagram-source');
+  const sourceCode = h('pre');
+  sourceCode.textContent = source;
+  sourceDetails.append(h('summary', null, 'Lihat kode Mermaid'), sourceCode);
+  diagram.append(output, sourceDetails);
+
+  if (!source.trim() || source.length > 12000 || source.split(/\r?\n/).length > 200) {
+    output.append(h('div', 'copilot-diagram-error', 'Diagram kosong atau terlalu besar untuk dirender.'));
+    return diagram;
+  }
+  if (typeof window.renderCopilotMermaid !== 'function' || !window.DOMPurify) {
+    output.append(h('div', 'copilot-diagram-error', 'Renderer Mermaid tidak tersedia; buka kode sumber untuk melihat diagram.'));
+    return diagram;
+  }
+
+  output.append(h('div', 'copilot-diagram-loading', 'Memuat diagram…'));
+  window.renderCopilotMermaid('copilotMermaid' + (++copilotDiagramSeq), source)
+    .then(result => {
+      if (!diagram.isConnected) return;
+      if (!result || typeof result.svg !== 'string') throw new Error('hasil SVG tidak valid');
+      const clean = window.DOMPurify.sanitize(result.svg, {
+        USE_PROFILES: { svg: true, svgFilters: true }
+      });
+      const template = document.createElement('template');
+      template.innerHTML = clean;
+      const svg = template.content.querySelector('svg');
+      if (!svg) throw new Error('SVG diagram kosong');
+      svg.querySelectorAll('a, foreignObject, image').forEach(element => element.remove());
+      svg.querySelectorAll('*').forEach(element => {
+        ['href', 'xlink:href'].forEach(attribute => {
+          const value = element.getAttribute(attribute);
+          if (value && !value.startsWith('#')) element.removeAttribute(attribute);
+        });
+      });
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', 'Diagram Mermaid');
+      output.replaceChildren(svg);
+    })
+    .catch(error => {
+      if (!diagram.isConnected) return;
+      output.replaceChildren(h('div', 'copilot-diagram-error',
+        'Diagram gagal dirender. Lu masih bisa lihat kode sumber di bawah.'));
+      console.warn('[copilot] diagram Mermaid gagal dirender', error);
+    });
+  return diagram;
+}
+function copilotSvgNode(source) {
+  if (typeof window.renderCopilotSvg !== 'function') {
+    return h('div', 'copilot-diagram-error', 'Renderer SVG tidak tersedia.');
+  }
+  return window.renderCopilotSvg(source);
+}
+function copilotHtmlRenderNode(source, height) {
+  if (typeof window.renderCopilotHtml !== 'function') {
+    return h('div', 'copilot-diagram-error', 'Renderer HTML preview tidak tersedia.');
+  }
+  return window.renderCopilotHtml(source, height);
+}
+function enhanceCopilotCodeBlocks(body, options = {}) {
   body.querySelectorAll('pre').forEach(pre => {
     const code = pre.querySelector('code');
     if (!code) return;
 
     const source = code.textContent || '';
+    if (options.renderDiagrams !== false && code.classList.contains('language-mermaid')) {
+      pre.replaceWith(copilotDiagramNode(source));
+      return;
+    }
     const lineCount = source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
     const wrapper = h('div', 'copilot-code-block');
     const toolbar = h('div', 'copilot-code-toolbar');
@@ -88,13 +350,13 @@ function enhanceCopilotCodeBlocks(body) {
     wrapper.append(toolbar, pre);
   });
 }
-function renderCopilotMarkdown(body, text) {
+function renderCopilotMarkdown(body, text, options = {}) {
   body.replaceChildren();
   try {
     if (window.marked && typeof window.marked.parse === 'function' && window.DOMPurify) {
       const html = window.marked.parse(text, { gfm: true });
       body.innerHTML = window.DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
-      enhanceCopilotCodeBlocks(body);
+      enhanceCopilotCodeBlocks(body, options);
     } else {
       body.textContent = text || '';
     }
@@ -102,18 +364,271 @@ function renderCopilotMarkdown(body, text) {
     body.textContent = text || '';
   }
 }
+const copilotFollowupsMarker = '<!-- copilot-followups:';
+function copilotAssistantVisibleText(text) {
+  const markerIndex = text.indexOf(copilotFollowupsMarker);
+  if (markerIndex >= 0) return text.slice(0, markerIndex).trimEnd();
+  for (let length = Math.min(text.length, copilotFollowupsMarker.length - 1); length > 0; length--) {
+    if (text.endsWith(copilotFollowupsMarker.slice(0, length))) {
+      return text.slice(0, -length).trimEnd();
+    }
+  }
+  return text;
+}
+function copilotAssistantFollowups(text) {
+  const markerIndex = text.lastIndexOf(copilotFollowupsMarker);
+  if (markerIndex < 0) return { content: text, suggestions: [] };
+  const content = text.slice(0, markerIndex).trimEnd();
+  const metadata = text.slice(markerIndex).match(/^<!-- copilot-followups:\s*(\[[\s\S]*?\])\s*-->\s*$/);
+  if (!metadata) return { content, suggestions: [] };
+  try {
+    const suggestions = JSON.parse(metadata[1]);
+    if (!Array.isArray(suggestions)) return { content, suggestions: [] };
+    const unique = [...new Set(suggestions
+      .filter(item => typeof item === 'string')
+      .map(item => item.trim())
+      .filter(item => item && item.length <= 160))].slice(0, 3);
+    return { content, suggestions: unique };
+  } catch (error) {
+    return { content, suggestions: [] };
+  }
+}
+function renderCopilotAssistantResponse(body, text, final = false) {
+  const result = final
+    ? copilotAssistantFollowups(text)
+    : { content: copilotAssistantVisibleText(text), suggestions: [] };
+  renderCopilotMarkdown(body, result.content);
+  if (!result.suggestions.length) return;
+  const followups = h('div', 'copilot-followups-message');
+  const list = h('div', 'copilot-followups');
+  result.suggestions.forEach(suggestion => {
+    const button = h('button', 'copilot-followup', suggestion);
+    button.type = 'button';
+    button.addEventListener('click', () => {
+      submitCopilotMessage(suggestion);
+    });
+    list.append(button);
+  });
+  followups.append(list);
+  const message = body.closest('.copilot-message');
+  const messages = $('#copilotMessages');
+  if (message && message.parentElement === messages) messages.insertBefore(followups, message.nextSibling);
+  else body.append(followups);
+}
 function appendCopilotMarkdown(body, text) {
   if (!text) return;
   const segment = h('div', 'copilot-markdown-segment');
-  renderCopilotMarkdown(segment, text);
+  renderCopilotAssistantResponse(segment, text, true);
   body.append(segment);
 }
-const copilotVisualizationIcons = new Set([
-  'analytics', 'bolt', 'check_circle', 'cloud', 'database', 'developer_board', 'dns', 'error',
-  'info', 'language', 'lightbulb', 'memory', 'monitoring', 'network_check', 'query_stats',
-  'router', 'schedule', 'security', 'settings', 'shield', 'signal_cellular_alt', 'speed',
-  'storage', 'task_alt', 'terminal', 'visibility', 'warning'
-]);
+function renderCopilotUserMessage(body, text) {
+  const pattern = /@visualize\b|@search\b|@memory\b|@mcp\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}/gi;
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    body.append(document.createTextNode(text.slice(offset, match.index)));
+    body.append(h('span', 'copilot-mention-badge', match[0]));
+    offset = match.index + match[0].length;
+  }
+  body.append(document.createTextNode(text.slice(offset)));
+}
+function appendCopilotWebSources(body, sources, id) {
+  body.replaceChildren();
+  if (!Array.isArray(sources) || !sources.length) {
+    body.append(h('div', 'copilot-note', 'Tidak ada situs yang berhasil diambil.'));
+    return;
+  }
+  const row = h('div', 'copilot-web-sources');
+  row.setAttribute('aria-label', 'Situs yang dikunjungi');
+  if (id) row.dataset.webSearchId = id;
+  sources.slice(0, 5).forEach(source => {
+    if (!source || typeof source.url !== 'string' || typeof source.host !== 'string') return;
+    let url;
+    try { url = new URL(source.url); }
+    catch { return; }
+    if (!['http:', 'https:'].includes(url.protocol)) return;
+    const pill = h('a', 'copilot-web-source');
+    pill.href = url.href;
+    pill.target = '_blank';
+    pill.rel = 'noopener noreferrer';
+    pill.title = (source.title || source.host) + '\n' + url.href;
+    pill.setAttribute('aria-label', 'Situs: ' + source.host);
+    if (typeof source.favicon === 'string' &&
+        /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}$/i.test(source.favicon)) {
+      const favicon = h('img', 'copilot-web-favicon');
+      favicon.alt = '';
+      favicon.loading = 'lazy';
+      favicon.src = source.favicon;
+      favicon.onerror = () => favicon.replaceWith(ic('language'));
+      pill.append(favicon);
+    } else {
+      pill.append(ic('language'));
+    }
+    pill.append(h('span', null, source.host));
+    row.append(pill);
+  });
+  if (row.childElementCount) body.append(row);
+}
+const copilotVisualizationIconPattern = /^[a-z][a-z0-9_]{0,47}$/;
+const copilotVisualizationAnimations = new Set(['pulse', 'float', 'spin', 'bounce', 'glow', 'shimmer']);
+function decorateCopilotVisualizationElement(node, element) {
+  if (typeof element.id === 'string') node.dataset.vizKey = element.id;
+  if (copilotVisualizationAnimations.has(element.animation)) {
+    node.classList.add('copilot-visualization-motion-' + element.animation);
+  }
+  return node;
+}
+function isCopilotVisualizationIcon(name) {
+  return typeof name === 'string' && copilotVisualizationIconPattern.test(name);
+}
+function updateCopilotQuizResult(card, result) {
+  const quiz = [...card.querySelectorAll('.copilot-visualization-quiz')]
+    .find(element => element.dataset.quizId === result.quizId);
+  if (!quiz) return;
+  quiz.dataset.submitted = 'true';
+  $$('input, textarea, button.copilot-quiz-submit', quiz).forEach(element => { element.disabled = true; });
+  (Array.isArray(result.answers) ? result.answers : []).forEach(answer => {
+    if (answer.type === 'essay' && typeof answer.answer === 'string') {
+      const input = [...quiz.querySelectorAll('textarea[data-question-id]')]
+        .find(item => item.dataset.questionId === answer.questionId);
+      if (input) input.value = answer.answer;
+    } else if (answer.type === 'choice' && answer.answer && typeof answer.answer.id === 'string') {
+      const input = [...quiz.querySelectorAll('input[type="radio"][data-question-id]')]
+        .find(item => item.dataset.questionId === answer.questionId && item.value === answer.answer.id);
+      if (input) input.checked = true;
+    }
+  });
+  const box = $('.copilot-quiz-result', quiz);
+  box.replaceChildren();
+  if (typeof result.isCorrect === 'boolean') {
+    box.append(h('strong', result.isCorrect ? 'correct' : 'incorrect',
+      result.isCorrect ? 'jawaban lu benar' : 'jawaban yang benar: ' + result.correctOption));
+    if (result.explanation) box.append(h('p', null, result.explanation));
+  } else {
+    const count = Array.isArray(result.answers) ? result.answers.length : 0;
+    box.append(h('strong', null, 'jawaban terkirim · ' + count + ' pertanyaan siap direview'));
+  }
+  if (!result.recordKey) return;
+  box.append(h('small', null, 'jawaban tersimpan di index database chat'));
+  const ask = h('button', 'btn secondary copilot-quiz-ask', 'bahas hasil dengan Copilot');
+  ask.type = 'button';
+  ask.onclick = async () => {
+    const sent = await submitCopilotMessage(
+      'baca seluruh record quiz dari index_database dengan key "' + result.recordKey +
+        '"; jika get mengembalikan hasMore, lanjutkan dengan nextOffset sampai record lengkap. ' +
+        'review setiap jawaban berdasarkan kunci dan rubrik; beri skor per pertanyaan, total skor, alasan singkat, dan saran perbaikan. nilai essay berdasarkan makna, bukan kecocokan teks persis.',
+      { clearInput: false }
+    );
+    if (sent) {
+      ask.textContent = 'review diminta';
+      ask.disabled = true;
+    }
+  };
+  box.append(ask);
+}
+function getCopilotQuizQuestions(element) {
+  if (Array.isArray(element.questions)) return element.questions;
+  if (typeof element.question === 'string' && Array.isArray(element.options)) {
+    return [{
+      id: 'question-1',
+      type: 'choice',
+      question: element.question,
+      options: element.options
+    }];
+  }
+  return [];
+}
+function createCopilotQuizNode(card, element) {
+  const quiz = h('section', 'copilot-visualization-quiz');
+  quiz.dataset.quizId = element.id;
+  if (element.title) quiz.append(h('strong', 'copilot-quiz-title', element.title));
+  const questions = getCopilotQuizQuestions(element);
+  questions.forEach((question, index) => {
+    const block = h('fieldset', 'copilot-quiz-question-block');
+    block.append(h('legend', 'copilot-quiz-question', (index + 1) + '. ' + question.question));
+    if (question.type === 'essay') {
+      const answer = h('textarea', 'copilot-quiz-essay');
+      answer.dataset.questionId = question.id;
+      answer.maxLength = 3000;
+      answer.rows = 4;
+      answer.placeholder = 'tulis jawaban lu di sini...';
+      block.append(answer);
+    } else {
+      const options = h('div', 'copilot-quiz-options');
+      const radioName = 'copilot-quiz-' + Math.random().toString(36).slice(2);
+      (question.options || []).forEach(option => {
+        const label = h('label', 'copilot-quiz-option');
+        const input = h('input');
+        input.type = 'radio';
+        input.name = radioName;
+        input.value = option.id;
+        input.dataset.questionId = question.id;
+        label.append(input, h('span', null, option.label));
+        options.append(label);
+      });
+      block.append(options);
+    }
+    quiz.append(block);
+  });
+  const submit = h('button', 'btn copilot-quiz-submit', 'kirim semua jawaban');
+  submit.type = 'button';
+  const result = h('div', 'copilot-quiz-result');
+  submit.onclick = async () => {
+    const answers = questions.map(question => {
+      if (question.type === 'essay') {
+        const input = [...quiz.querySelectorAll('textarea[data-question-id]')]
+          .find(item => item.dataset.questionId === question.id);
+        return { questionId: question.id, text: input ? input.value : '' };
+      }
+      const selected = [...quiz.querySelectorAll('input[type="radio"]:checked')]
+        .find(item => item.dataset.questionId === question.id);
+      return { questionId: question.id, optionId: selected ? selected.value : '' };
+    });
+    if (answers.some(answer => !(answer.text ? answer.text.trim() : answer.optionId))) {
+      result.replaceChildren(h('small', 'copilot-quiz-hint', 'jawab semua pertanyaan dulu.'));
+      return;
+    }
+    if (!CP.active) return;
+    submit.disabled = true;
+    try {
+      const response = await api(
+        'POST',
+        '/copilot/chats/' + encodeURIComponent(CP.active) +
+          '/visualizations/' + encodeURIComponent(card.dataset.visualizationId) + '/quiz',
+        { quizId: element.id, answers }
+      );
+      updateCopilotQuizResult(card, response.result);
+      const ask = $('.copilot-quiz-ask', quiz);
+      if (ask) ask.click();
+    } catch (error) {
+      toast(error.message || 'jawaban kuis gagal disimpan', 'err');
+      submit.disabled = false;
+    } finally {
+      if (quiz.dataset.submitted !== 'true') submit.disabled = false;
+    }
+  };
+  quiz.append(submit, result);
+  return decorateCopilotVisualizationElement(quiz, element);
+}
+function copilotVisualizationAssetTicket(card, element) {
+  if (!CP.active || !element.assetId || !card.dataset.visualizationId) {
+    return Promise.reject(new Error('asset visualisasi tidak valid'));
+  }
+  return api(
+    'POST',
+    '/copilot/chats/' + encodeURIComponent(CP.active) +
+      '/visualizations/' + encodeURIComponent(card.dataset.visualizationId) +
+      '/assets/' + encodeURIComponent(element.assetId) + '/ticket',
+    {}
+  ).then(ticket => {
+    let url;
+    try { url = new URL(ticket.url, window.location.origin); }
+    catch { throw new Error('url asset visualisasi tidak valid'); }
+    if (url.origin !== window.location.origin || !/^\/dl\/[a-f0-9]{32}$/.test(url.pathname)) {
+      throw new Error('url asset visualisasi tidak valid');
+    }
+    return { ...ticket, url: url.href };
+  });
+}
 function copilotVisualizationNode(spec, id) {
   const card = h('section', 'copilot-visualization');
   if (id) card.dataset.visualizationId = id;
@@ -122,7 +637,7 @@ function copilotVisualizationNode(spec, id) {
     card.append(h('div', 'copilot-visualization-pending', 'Visualisasi tidak dapat ditampilkan.'));
     return card;
   }
-  if (typeof spec.icon === 'string' && copilotVisualizationIcons.has(spec.icon)) {
+  if (isCopilotVisualizationIcon(spec.icon)) {
     heading.append(ic(spec.icon));
   }
   heading.append(h('strong', null, spec.title));
@@ -132,7 +647,7 @@ function copilotVisualizationNode(spec, id) {
   let metricGrid = null;
   const tone = value => ['neutral', 'success', 'warning', 'danger', 'accent'].includes(value) ? value : 'accent';
   const icon = (parent, name) => {
-    if (typeof name === 'string' && copilotVisualizationIcons.has(name)) parent.append(ic(name));
+    if (isCopilotVisualizationIcon(name)) parent.append(ic(name));
   };
   (spec.elements || []).forEach(element => {
     if (!element || typeof element !== 'object') return;
@@ -151,21 +666,49 @@ function copilotVisualizationNode(spec, id) {
       const value = h('strong', 'copilot-visualization-metric-value', String(element.value ?? ''));
       value.append(document.createTextNode(element.unit || ''));
       metric.append(value);
-      metricGrid.append(metric);
+      metricGrid.append(decorateCopilotVisualizationElement(metric, element));
       return;
     }
     metricGrid = null;
     if (element.type === 'heading') {
-      content.append(h('h4', 'copilot-visualization-section', element.text || ''));
+      content.append(decorateCopilotVisualizationElement(h('h4', 'copilot-visualization-section', element.text || ''), element));
     } else if (element.type === 'text') {
-      content.append(h('p', 'copilot-visualization-text', element.text || ''));
+      const text = h(element.markdown ? 'div' : 'p',
+        element.markdown ? 'copilot-visualization-markdown' : 'copilot-visualization-text');
+      if (element.markdown) renderCopilotMarkdown(text, element.text || '');
+      else text.textContent = element.text || '';
+      content.append(decorateCopilotVisualizationElement(text, element));
+    } else if (element.type === 'diagram') {
+      content.append(decorateCopilotVisualizationElement(copilotDiagramNode(element.code || ''), element));
+    } else if (element.type === 'svg') {
+      content.append(decorateCopilotVisualizationElement(copilotSvgNode(element.code || ''), element));
+    } else if (element.type === 'html_render') {
+      content.append(decorateCopilotVisualizationElement(
+        copilotHtmlRenderNode(element.html || '', element.height), element));
+    } else if (element.type === 'rich_text') {
+      const line = h('p', 'copilot-visualization-rich-text');
+      (element.parts || []).forEach(part => {
+        if (part.type === 'text') line.append(document.createTextNode(part.text || ''));
+        else if (part.type === 'icon' && isCopilotVisualizationIcon(part.icon)) {
+          const symbol = ic(part.icon);
+          symbol.classList.add('copilot-visualization-inline-icon');
+          symbol.setAttribute('aria-label', part.icon.replace(/_/g, ' '));
+          line.append(symbol);
+        }
+      });
+      content.append(decorateCopilotVisualizationElement(line, element));
     } else if (element.type === 'icon') {
       const item = h('div', 'copilot-visualization-icon');
       icon(item, element.icon);
       if (element.text) item.append(h('span', null, element.text));
-      content.append(item);
+      content.append(decorateCopilotVisualizationElement(item, element));
+    } else if (element.type === 'motion') {
+      const item = h('div', 'copilot-visualization-motion');
+      icon(item, element.icon);
+      if (element.text) item.append(h('span', null, element.text));
+      content.append(decorateCopilotVisualizationElement(item, element));
     } else if (element.type === 'divider') {
-      content.append(h('div', 'copilot-visualization-divider'));
+      content.append(decorateCopilotVisualizationElement(h('div', 'copilot-visualization-divider'), element));
     } else if (element.type === 'progress') {
       const row = h('div', 'copilot-visualization-progress');
       if (typeof element.id === 'string') row.dataset.vizKey = element.id;
@@ -182,14 +725,14 @@ function copilotVisualizationNode(spec, id) {
       fill.style.width = Math.max(0, Math.min(100, Number(element.value) / max * 100)) + '%';
       track.append(fill);
       row.append(label, track);
-      content.append(row);
+      content.append(decorateCopilotVisualizationElement(row, element));
     } else if (element.type === 'status') {
       const row = h('div', 'copilot-visualization-status');
       const label = h('span', 'copilot-visualization-status-label');
       icon(label, element.icon);
       label.append(h('span', null, element.label || ''));
       row.append(label, h('span', 'copilot-visualization-badge tone-' + tone(element.tone), element.value || ''));
-      content.append(row);
+      content.append(decorateCopilotVisualizationElement(row, element));
     } else if (element.type === 'chart' && Array.isArray(element.labels) && Array.isArray(element.values)) {
       const chart = h('div', 'copilot-visualization-chart');
       chart.append(h('h4', 'copilot-visualization-section', element.title || 'Grafik'));
@@ -205,7 +748,120 @@ function copilotVisualizationNode(spec, id) {
         row.append(details, track);
         chart.append(row);
       });
-      content.append(chart);
+      content.append(decorateCopilotVisualizationElement(chart, element));
+    } else if (element.type === 'pie' && Array.isArray(element.labels) && Array.isArray(element.values)) {
+      const layout = h('div', 'copilot-visualization-pie-layout');
+      const colors = ['#4f8cff', '#42b883', '#ffb547', '#f16b7a', '#9b7cf6', '#32b7c9', '#ec77c0', '#8e9aa8'];
+      const total = element.values.reduce((sum, value) => sum + Number(value || 0), 0);
+      let start = 0;
+      const segments = element.values.map((value, index) => {
+        const end = start + Number(value || 0) / total * 100;
+        const segment = colors[index % colors.length] + ' ' + start + '% ' + end + '%';
+        start = end;
+        return segment;
+      });
+      const pie = h('div', 'copilot-visualization-pie');
+      pie.style.background = 'conic-gradient(' + segments.join(', ') + ')';
+      pie.setAttribute('role', 'img');
+      pie.setAttribute('aria-label', element.title || 'pie chart');
+      const legend = h('div', 'copilot-visualization-pie-legend');
+      element.labels.forEach((label, index) => {
+        const item = h('div', 'copilot-visualization-pie-item');
+        const swatch = h('span', 'copilot-visualization-pie-swatch');
+        swatch.style.backgroundColor = colors[index % colors.length];
+        item.append(swatch, h('span', null, String(label)), h('strong', null, String(element.values[index])));
+        legend.append(item);
+      });
+      layout.append(pie, legend);
+      content.append(h('h4', 'copilot-visualization-section', element.title || 'Pie chart'), decorateCopilotVisualizationElement(layout, element));
+    } else if (element.type === 'quiz') {
+      content.append(createCopilotQuizNode(card, element));
+    } else if (element.type === 'button') {
+      const button = h('button', 'btn copilot-visualization-button', element.label || 'aksi');
+      button.type = 'button';
+      button.onclick = () => {
+        if (element.action === 'toggle') {
+          const target = [...card.querySelectorAll('[data-viz-key]')]
+            .find(item => item.dataset.vizKey === element.target);
+          if (!target) return;
+          target.hidden = !target.hidden;
+          button.setAttribute('aria-expanded', String(!target.hidden));
+        } else if (element.action === 'send_to_ai') {
+          submitCopilotMessage(element.message, { clearInput: false });
+        }
+      };
+      content.append(decorateCopilotVisualizationElement(button, element));
+    } else if (element.type === 'download') {
+      const link = h('button', 'btn secondary copilot-visualization-download');
+      link.type = 'button';
+      link.append(ic('download'), h('span', null, element.label || 'unduh file'));
+      if (element.fileName) link.title = element.fileName;
+      link.onclick = async () => {
+        link.disabled = true;
+        try {
+          const ticket = await copilotVisualizationAssetTicket(card, element);
+          const anchor = document.createElement('a');
+          anchor.href = ticket.url;
+          if (element.fileName) anchor.download = element.fileName;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        } catch (error) {
+          toast(error.message || 'file visualisasi gagal diunduh', 'err');
+          link.disabled = false;
+        }
+      };
+      content.append(decorateCopilotVisualizationElement(link, element));
+    } else if (element.type === 'media') {
+      const figure = h('figure', 'copilot-visualization-media');
+      const height = Math.max(80, Math.min(700, Number(element.height) || 320)) + 'px';
+      if (element.mode === 'wallpaper' && typeof element.mediaType === 'string' &&
+          element.mediaType.startsWith('image/')) {
+        const wallpaper = h('div', 'copilot-visualization-wallpaper fit-' +
+          (element.fit === 'cover' ? 'cover' : 'contain'));
+        wallpaper.style.height = height;
+        wallpaper.setAttribute('role', 'img');
+        wallpaper.setAttribute('aria-label', element.alt || element.caption || 'visualisasi wallpaper');
+        if (element.overlayText) wallpaper.append(h('span', null, element.overlayText));
+        figure.append(wallpaper);
+        copilotVisualizationAssetTicket(card, element)
+          .then(ticket => { wallpaper.style.backgroundImage = 'url("' + ticket.url + '")'; })
+          .catch(error => {
+            wallpaper.replaceChildren(h('span', 'copilot-visualization-pending',
+              error.message || 'media visualisasi gagal dimuat.'));
+          });
+      } else {
+        let media;
+        if (typeof element.mediaType === 'string' && element.mediaType.startsWith('image/')) {
+          media = h('img');
+          media.alt = element.alt || '';
+          media.loading = 'lazy';
+        } else if (typeof element.mediaType === 'string' && element.mediaType.startsWith('video/')) {
+          media = h('video');
+          media.controls = true;
+          media.preload = 'metadata';
+          media.playsInline = true;
+        } else {
+          figure.append(h('div', 'copilot-visualization-pending', 'format media tidak didukung.'));
+        }
+        if (media) {
+          media.className = 'copilot-visualization-media-content fit-' +
+            (element.fit === 'cover' ? 'cover' : 'contain');
+          media.style.height = height;
+          media.style.maxHeight = height;
+          media.addEventListener('error', () => toast('media visualisasi gagal dimuat', 'err'), { once: true });
+          figure.append(media);
+          copilotVisualizationAssetTicket(card, element)
+            .then(ticket => { media.src = ticket.url; })
+            .catch(error => {
+              media.remove();
+              figure.append(h('div', 'copilot-visualization-pending',
+                error.message || 'media visualisasi gagal dimuat.'));
+            });
+        }
+      }
+      if (element.caption) figure.append(h('figcaption', null, element.caption));
+      content.append(decorateCopilotVisualizationElement(figure, element));
     } else if (element.type === 'range') {
       const control = h('label', 'copilot-visualization-range');
       const row = h('span', 'copilot-visualization-row');
@@ -237,7 +893,10 @@ function copilotVisualizationNode(spec, id) {
         }
       });
       control.append(row, input);
-      content.append(control);
+      content.append(decorateCopilotVisualizationElement(control, element));
+    } else {
+      content.append(h('div', 'copilot-visualization-pending',
+        'Elemen visualisasi tidak dikenal oleh versi panel ini. Muat ulang halaman untuk memperbarui renderer.'));
     }
   });
   card.append(content);
@@ -260,10 +919,10 @@ function copilotMessage(role, text) {
   const row = h('div', 'copilot-message ' + role);
   row.append(h('div', 'copilot-role', role === 'user' ? 'Kamu' : 'Copilot'));
   const body = h('div', 'copilot-message-body' + (role === 'assistant' ? '' : ' plain'));
-  if (role === 'assistant') renderCopilotMarkdown(body, text || '');
-  else body.textContent = text || '';
   row.append(body);
   $('#copilotMessages').append(row);
+  if (role === 'assistant') renderCopilotAssistantResponse(body, text || '', true);
+  else renderCopilotUserMessage(body, text || '');
   copilotScroll();
   return body;
 }
@@ -325,20 +984,56 @@ function copilotActivity(id, label) {
 function copilotActivityText(node) {
   return $('.copilot-activity-details', node);
 }
-function renderCopilotToolResult(node, result, error) {
+function renderCopilotToolResult(node, result, error, toolName) {
   const box = $('.copilot-tool-result', node);
   if (!box) return;
   box.replaceChildren();
-  for (const block of (result && result.contents || [])) {
-    if (block.type === 'text' && block.text) {
-      box.append(h('pre', 'copilot-tool-result-text', block.text));
-    } else if (block.type === 'image' && block.data && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data) &&
-        /^image\/(?:png|jpeg|gif|webp)$/i.test(block.mimeType || '')) {
-      const image = h('img', 'copilot-tool-result-image');
-      image.alt = 'Gambar dari hasil tool';
-      image.loading = 'lazy';
-      image.src = 'data:' + block.mimeType + ';base64,' + block.data;
-      box.append(image);
+  let renderedDiscovery = false;
+  if (toolName === 'find_mcp_tools') {
+    const text = (result && result.contents || [])
+      .filter(block => block.type === 'text')
+      .map(block => block.text || '')
+      .join('\n');
+    try {
+      const discovery = JSON.parse(text);
+      if (Array.isArray(discovery.matches)) {
+        renderedDiscovery = true;
+        if (!discovery.matches.length) {
+          box.append(h('div', 'copilot-note', 'Tidak ada tool MCP yang cocok.'));
+        }
+        discovery.matches.forEach(match => {
+          if (!match || typeof match.serverName !== 'string' || typeof match.toolName !== 'string') return;
+          const item = h('div', 'copilot-mcp-discovery-match');
+          const title = h('div', 'copilot-mcp-discovery-title');
+          title.append(h('code', null, match.toolName), h('span', null, 'di'), h('strong', null, match.serverName));
+          item.append(title);
+          if (typeof match.description === 'string' && match.description) {
+            item.append(h('p', null, match.description));
+          }
+          const connection = match.serverStatus === 'connected'
+            ? 'tersambung'
+            : 'status konektor: ' + (match.serverStatus || 'unknown');
+          const approval = match.requireApproval === false
+            ? 'konfirmasi dilewati hanya untuk panggilan read-only'
+            : 'perlu konfirmasi';
+          item.append(h('small', null, connection + ' · ' + approval));
+          box.append(item);
+        });
+      }
+    } catch {}
+  }
+  if (!renderedDiscovery) {
+    for (const block of (result && result.contents || [])) {
+      if (block.type === 'text' && block.text) {
+        box.append(h('pre', 'copilot-tool-result-text', block.text));
+      } else if (block.type === 'image' && block.data && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data) &&
+          /^image\/(?:png|jpeg|gif|webp)$/i.test(block.mimeType || '')) {
+        const image = h('img', 'copilot-tool-result-image');
+        image.alt = 'Gambar dari hasil tool';
+        image.loading = 'lazy';
+        image.src = 'data:' + block.mimeType + ';base64,' + block.data;
+        box.append(image);
+      }
     }
   }
   if (error) box.append(h('pre', 'copilot-tool-result-error', error));
@@ -365,9 +1060,10 @@ function updateCopilotWorkSummary() {
   if (!CP.workDrawer || !CP.workList) return;
   const states = [...CP.commandStates.values()];
   const running = states.filter(state =>
-    state === 'Berjalan' || state === 'Menyiapkan command' || state === 'Menunggu persetujuan'
+    state === 'Berjalan' || state === 'Menyiapkan command' || state === 'Menunggu persetujuan' ||
+    state === 'Mencari tool MCP' || state === 'Mencari web'
   ).length;
-  const failed = states.some(state => state === 'Gagal' || /^Kode [^0]/.test(state));
+  const failed = states.some(state => state.startsWith('Gagal') || /^Kode [^0]/.test(state));
   $('.copilot-work-title', CP.workDrawer).textContent = running
     ? 'Copilot sedang bekerja'
     : (failed ? 'Copilot menyelesaikan aktivitas dengan error' : 'Copilot menyelesaikan aktivitas');
@@ -438,6 +1134,7 @@ function renderCopilotHistory(chat) {
   CP.assistantSegment = null;
   CP.assistantMessageIds.clear();
   CP.visualizations.clear();
+  CP.webSearches.clear();
   const assistantTurns = new Map();
   const history = [
     ...(chat.messages || []).map(message => ({ kind: 'message', at: message.at || 0, message })),
@@ -471,7 +1168,15 @@ function renderCopilotHistory(chat) {
       return;
     }
     const a = item.activity;
-    if (a.kind === 'visualization') {
+    if (a.kind === 'web_search') {
+      if (a.id) CP.webSearches.add(a.id);
+      const node = copilotActivity(a.id, a.success === false ? 'Gagal' : 'Pencarian selesai');
+      $('.copilot-command-inline', node).textContent = 'Web search';
+      $('.copilot-command-meta', node).textContent = a.query ? 'Query: ' + a.query : '';
+      copilotActivityText(node).textContent = a.query || '';
+      node.classList.toggle('failed', a.success === false);
+      appendCopilotWebSources($('.copilot-tool-result', node), a.sources, a.id);
+    } else if (a.kind === 'visualization') {
       if (a.id) CP.visualizations.add(a.id);
       let body = a.turnId && assistantTurns.get(a.turnId);
       if (!body) {
@@ -479,6 +1184,10 @@ function renderCopilotHistory(chat) {
         if (a.turnId) assistantTurns.set(a.turnId, body);
       }
       body.append(copilotVisualizationNode(a.spec, a.id));
+    } else if (a.kind === 'visualization_quiz_result') {
+      const card = [...box.querySelectorAll('.copilot-visualization')]
+        .find(element => element.dataset.visualizationId === a.visualizationId);
+      if (card) updateCopilotQuizResult(card, a.result);
     } else if (a.kind === 'command') {
       const label = a.running ? 'Berjalan' : (a.error ? 'Gagal' : (a.signal ? 'Dihentikan' : (a.code === 0 ? 'Selesai' : 'Kode ' + a.code)));
       const node = copilotCommandActivity(a.id, label, a.command, a.cwd);
@@ -487,8 +1196,12 @@ function renderCopilotHistory(chat) {
       if (a.error) appendCopilotCommandOutput(node, '\n' + a.error);
     } else {
       const node = copilotActivity(a.id, a.success ? 'Selesai' : 'Gagal');
-      $('.copilot-command-inline', node).textContent = a.name || 'MCP tool';
-      renderCopilotToolResult(node, a.result || { contents: [{ type: 'text', text: a.output || '' }] }, a.error);
+      const toolLabel = a.toolName || a.name || 'MCP tool';
+      $('.copilot-command-inline', node).textContent = a.serverName
+        ? toolLabel + ' · ' + a.serverName
+        : toolLabel;
+      $('.copilot-command-meta', node).textContent = a.serverName ? 'Konektor MCP: ' + a.serverName : '';
+      renderCopilotToolResult(node, a.result || { contents: [{ type: 'text', text: a.output || '' }] }, a.error, a.name);
       if (!a.success) node.classList.add('failed');
     }
   });
@@ -594,19 +1307,24 @@ async function openCopilotSettings() {
     toast(e.message || 'Pengaturan Copilot gagal dibuka', 'err');
   }
 }
-async function loadCopilotChat(id) {
+async function loadCopilotChat(id, options = {}) {
+  const loadSeq = ++CP.chatLoadSeq;
   try {
     const chat = await api('GET', '/copilot/chats/' + encodeURIComponent(id));
+    if (loadSeq !== CP.chatLoadSeq) return;
     setActiveCopilotChat(chat.id);
     CP.after = chat.running ? Math.max(0, chat.turnStartSeq - 1) : chat.eventSeq;
     CP.replayUntil = chat.running ? chat.eventSeq : 0;
+    CP.replayAssistantThroughSeq = chat.running ? (chat.replayAssistantThroughSeq || 0) : 0;
     renderCopilotHistory(chat);
     renderCopilotChats();
     updateCopilotControls();
     if (chat.running) await copilotPoll();
     if (window.innerWidth <= 680) $('#copilotSidebar').classList.add('closed');
   } catch (e) {
-    toast(e.message || 'Chat Copilot gagal dibuka', 'err');
+    if (loadSeq === CP.chatLoadSeq && !options.quiet) {
+      toast(e.message || 'Chat Copilot gagal dibuka', 'err');
+    }
   }
 }
 async function loadCopilot() {
@@ -750,6 +1468,7 @@ async function copilotPoll() {
       CP.chats = data.chats || [];
       renderCopilotChats();
       updateCopilotControls();
+      await loadCopilotChat(id);
     }
   } catch (e) {
     if (e.status !== 404) $('#copilotAuthText').textContent = e.message || 'Koneksi Copilot terputus.';
@@ -759,6 +1478,8 @@ async function copilotPoll() {
 }
 function handleCopilotEvent(event) {
   const data = event.data || {};
+  if (event.seq <= CP.replayAssistantThroughSeq &&
+      ['turn_start', 'assistant_delta', 'assistant_final'].includes(event.type)) return;
   if (event.type === 'turn_start') {
     CP.workDrawer = null;
     CP.workList = null;
@@ -771,15 +1492,17 @@ function handleCopilotEvent(event) {
     if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '');
     const segment = ensureCopilotAssistantSegment();
     CP.assistantText += data.text || '';
-    renderCopilotMarkdown(segment, CP.assistantText);
+    renderCopilotAssistantResponse(segment, CP.assistantText);
     copilotScroll();
   } else if (event.type === 'assistant_final') {
     if (data.messageId && CP.assistantMessageIds.has(data.messageId)) return;
     if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '');
     if (typeof data.content === 'string' && data.content) {
-      const segment = ensureCopilotAssistantSegment();
       CP.assistantText = data.content;
-      renderCopilotMarkdown(segment, CP.assistantText);
+    }
+    if (CP.assistantText) {
+      const segment = ensureCopilotAssistantSegment();
+      renderCopilotAssistantResponse(segment, CP.assistantText, !data.continued);
     }
     if (data.continued) {
       CP.assistantText = '';
@@ -802,24 +1525,63 @@ function handleCopilotEvent(event) {
     CP.assistantSegment = null;
     CP.assistantText = '';
     copilotScroll();
+  } else if (event.type === 'visualization_quiz_result') {
+    const card = [...$('#copilotMessages').querySelectorAll('.copilot-visualization')]
+      .find(element => element.dataset.visualizationId === data.visualizationId);
+    if (card) updateCopilotQuizResult(card, data.result || {});
+  } else if (event.type === 'web_sources') {
+    if (data.id && CP.webSearches.has(data.id)) return;
+    if (data.id) CP.webSearches.add(data.id);
+    const node = CP.activities.get(data.id) || copilotActivity(data.id, 'Pencarian selesai');
+    $('.copilot-command-inline', node).textContent = 'Web search';
+    $('.copilot-command-state', node).textContent = 'Pencarian selesai';
+    appendCopilotWebSources($('.copilot-tool-result', node), data.sources, data.id);
+    CP.commandStates.set(data.id, 'Pencarian selesai');
+    updateCopilotWorkSummary();
+    copilotScroll();
   } else if (event.type === 'tool_start') {
     if (data.name === 'render_visualization') {
       return;
+    } else if (data.name === 'web_search') {
+      const node = copilotActivity(data.id, 'Mencari web');
+      $('.copilot-command-inline', node).textContent = 'Web search';
+      const query = data.args && data.args.query || '';
+      $('.copilot-command-meta', node).textContent = query ? 'Query: ' + query : '';
+      copilotActivityText(node).textContent = query;
     } else if (data.name === 'run_command' || data.name === 'run_safe_command') {
       const args = data.args || {};
       copilotCommandActivity(data.id, 'Menyiapkan command', args.command || args.action || data.name, args.cwd);
     } else {
-      const node = copilotActivity(data.id, 'Berjalan');
+      const state = data.name === 'find_mcp_tools'
+        ? 'Mencari tool MCP'
+        : 'Berjalan';
+      const node = copilotActivity(data.id, state);
       copilotActivityText(node).textContent = JSON.stringify(data.args || {}, null, 2);
-      $('.copilot-command-inline', node).textContent = data.name || 'MCP tool';
+      const toolLabel = data.toolName || data.name || 'MCP tool';
+      $('.copilot-command-inline', node).textContent = data.serverName
+        ? toolLabel + ' · ' + data.serverName
+        : toolLabel;
+      $('.copilot-command-meta', node).textContent = data.serverName ? 'Konektor MCP: ' + data.serverName : '';
     }
   } else if (event.type === 'tool_complete') {
     if (data.name === 'render_visualization') return;
+    if (data.name === 'web_search') {
+      const node = CP.activities.get(data.id) || copilotActivity(data.id);
+      node.classList.toggle('failed', !data.success);
+      $('.copilot-command-state', node).textContent = data.success ? 'Pencarian selesai' : 'Gagal mencari web';
+      if (!data.success) {
+        const box = $('.copilot-tool-result', node);
+        box.replaceChildren(h('pre', 'copilot-tool-result-error', data.error || 'Pencarian web gagal.'));
+      }
+      CP.commandStates.set(data.id, data.success ? 'Pencarian selesai' : 'Gagal mencari web');
+      updateCopilotWorkSummary();
+      return;
+    }
     const node = CP.activities.get(data.id) || copilotActivity(data.id);
     if (node.classList.contains('copilot-tool-drawer')) {
       node.classList.toggle('failed', !data.success);
       $('.copilot-command-state', node).textContent = data.success ? 'Selesai' : 'Gagal';
-      renderCopilotToolResult(node, data.result, data.error);
+      renderCopilotToolResult(node, data.result, data.error, data.name);
       CP.commandStates.set(data.id, data.success ? 'Selesai' : 'Gagal');
       updateCopilotWorkSummary();
     } else if (node.classList.contains('copilot-command-drawer')) {
@@ -991,26 +1753,33 @@ async function newCopilotChat() {
     toast(e.message || 'Chat baru gagal dibuat', 'err');
   }
 }
-async function sendCopilotMessage(event) {
-  event.preventDefault();
+async function submitCopilotMessage(message, options = {}) {
   const input = $('#copilotInput');
-  const message = input.value.trim();
-  if (!message || !CP.active || CP.busy) return;
+  if (!message || !CP.active || CP.busy) return false;
+  const chatId = CP.active;
+  hideCopilotMentionSuggestions();
   CP.busy = true;
   updateCopilotControls();
   try {
-    await api('POST', '/copilot/chats/' + encodeURIComponent(CP.active) + '/messages', { message });
-    input.value = '';
-    await loadCopilotChat(CP.active);
-    const chat = CP.chats.find(c => c.id === CP.active);
+    await api('POST', '/copilot/chats/' + encodeURIComponent(chatId) + '/messages', { message });
+    if (options.clearInput !== false && CP.active === chatId && input.value.trim() === message) input.value = '';
+    const chat = CP.chats.find(c => c.id === chatId);
     if (chat) chat.running = true;
     updateCopilotControls();
+    if (CP.active === chatId) await loadCopilotChat(chatId);
+    return true;
   } catch (e) {
+    if (CP.active === chatId) await loadCopilotChat(chatId, { quiet: true });
     toast(e.message || 'Pesan gagal dikirim', 'err');
+    return false;
   } finally {
     CP.busy = false;
     updateCopilotControls();
   }
+}
+async function sendCopilotMessage(event) {
+  event.preventDefault();
+  await submitCopilotMessage($('#copilotInput').value.trim());
 }
 async function deleteCopilotChat() {
   if (!CP.active || !(await confirmD('Hapus chat?', 'Riwayat chat dan aktivitasnya akan dihapus.', 'Hapus', true))) return;

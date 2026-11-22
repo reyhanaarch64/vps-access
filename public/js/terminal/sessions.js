@@ -181,18 +181,18 @@ function terminalKey(key) {
     DOWN: ESC + '[B',
     RIGHT: ESC + '[C',
     LEFT: ESC + '[D',
-    'C-X': String.fromCharCode(24),
-    'C-O': String.fromCharCode(15),
-    'C-W': String.fromCharCode(23),
-    'C-G': String.fromCharCode(7),
-    'C-C': String.fromCharCode(3),
-    'C-D': String.fromCharCode(4),
-    'C-Z': String.fromCharCode(26),
-    'C-L': String.fromCharCode(12),
-    'C-R': String.fromCharCode(18),
-    'C-U': String.fromCharCode(21),
-    'C-K': String.fromCharCode(11),
-    'C-Y': String.fromCharCode(25)
+    F1: ESC + 'OP',
+    F2: ESC + 'OQ',
+    F3: ESC + 'OR',
+    F4: ESC + 'OS',
+    F5: ESC + '[15~',
+    F6: ESC + '[17~',
+    F7: ESC + '[18~',
+    F8: ESC + '[19~',
+    F9: ESC + '[20~',
+    F10: ESC + '[21~',
+    F11: ESC + '[23~',
+    F12: ESC + '[24~'
   };
   if (keys[key] !== undefined) sendTerminalInput(keys[key]);
   const t = activeWebTerminal();

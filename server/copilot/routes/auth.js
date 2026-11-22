@@ -1,9 +1,60 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 function registerCopilotAuthRoutes(app, deps) {
   const { wrap, HttpError, scope, getClient, getLoginJob, startLogin, enablePlaintextTokenStorage,
     store, SETTINGS_LANGUAGES, SETTINGS_VERBOSITIES, MAX_CUSTOM_INSTRUCTIONS, DEFAULT_SETTINGS,
     sessions, saveStore, refreshClientAfterLogin, beginSessionConfigChange } = deps;
+  const previewTickets = new Map();
+  const previewCsp = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com",
+    "style-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://fonts.googleapis.com",
+    "font-src https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://fonts.gstatic.com",
+    'img-src data: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://images.unsplash.com https://images.pexels.com https://placehold.co',
+    'media-src data: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://images.unsplash.com https://images.pexels.com https://placehold.co',
+    "connect-src 'none'",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "worker-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+    'frame-ancestors \'self\'',
+    'sandbox allow-scripts'
+  ].join('; ');
+
+  app.post('/api/copilot/previews', wrap(async (req, res) => {
+    const html = req.body && req.body.html;
+    if (typeof html !== 'string' || !html.trim() || html.length > 32000) {
+      throw new HttpError(400, 'HTML preview kosong atau terlalu besar');
+    }
+    const now = Date.now();
+    for (const [id, ticket] of previewTickets) {
+      if (ticket.expiresAt <= now) previewTickets.delete(id);
+    }
+    while (previewTickets.size >= 50) previewTickets.delete(previewTickets.keys().next().value);
+    const id = crypto.randomBytes(16).toString('hex');
+    previewTickets.set(id, { html, expiresAt: now + 60_000 });
+    res.json({ url: '/copilot-preview/' + id });
+  }));
+
+  app.get('/copilot-preview/:id', (req, res) => {
+    const ticket = previewTickets.get(req.params.id);
+    previewTickets.delete(req.params.id);
+    if (!ticket || ticket.expiresAt <= Date.now()) {
+      res.status(404).type('text').send('preview sudah kedaluwarsa');
+      return;
+    }
+    res.removeHeader('X-Frame-Options');
+    res.set({
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': previewCsp,
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff'
+    }).type('html').send(ticket.html);
+  });
+
   app.get('/api/copilot/status', wrap(async (req, res) => {
     const copilot = await getClient();
     const status = await copilot.getAuthStatus();

@@ -130,7 +130,7 @@ registerProcessRoutes(app, {
 registerPackageRoutes(app, { wrap, SCOPE, spawn });
 
 copilotApi = createCopilotApi(app, {
-  wrap, HttpError, guard, scope: SCOPE, block: BLOCK, validName, dropPublicUnder
+  wrap, HttpError, guard, scope: SCOPE, block: BLOCK, validName, dropPublicUnder, tickets, TICKET_MS
 });
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'endpoint tidak ada' }));

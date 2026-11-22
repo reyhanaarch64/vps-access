@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createCopilotTools, normalizeVisualization } = require('./tools');
+const { createCopilotTools, normalizeVisualization, searchMcpTools } = require('./tools');
 
 const sampleVisualization = {
   title: 'VPS Monitor',
@@ -15,6 +15,89 @@ const sampleVisualization = {
     { type: 'range', label: 'CPU usage', value: 42, min: 0, max: 100, step: 1, unit: '%', target: 'cpu' }
   ]
 };
+
+test('finds MCP tools by approximate name across connectors and can restrict the search', () => {
+  const servers = [
+    { name: 'mail-a', tools: [{ name: 'mail.send', description: 'Send an email', readOnlyHint: false }] },
+    { name: 'mail-b', tools: [{ name: 'mail.search', description: 'Search messages' }] },
+    { name: 'calendar', tools: [{ name: 'event.create', description: 'Create a calendar event' }] }
+  ];
+  const matches = searchMcpTools('mail.sned', servers);
+  assert.equal(matches[0].serverName, 'mail-a');
+  assert.equal(matches[0].toolName, 'mail.send');
+  assert.deepEqual(searchMcpTools('mail.send', servers, 'mail-b').map(tool => tool.toolName), ['mail.search']);
+  assert.deepEqual(searchMcpTools('unknown-operation', servers), []);
+  assert.throws(() => searchMcpTools('mcp tools', servers), /terlalu umum/);
+  assert.throws(() => searchMcpTools('mail.send', servers, ''), /nama konektor/);
+});
+
+test('find_mcp_tools returns connector and exact tool metadata without calling MCP', () => {
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {},
+    MAX_COMMAND: 2000,
+    files: {},
+    runCommand() {},
+    guard() {},
+    store: {
+      mcpServers: [{
+        name: 'mail',
+        status: 'connected',
+        tools: [{ name: 'mail.send', description: 'Send a message', requireApproval: true }]
+      }]
+    },
+    saveStore() {},
+    emit() {}
+  });
+  const tool = copilotTools({}).find(item => item.name === 'find_mcp_tools');
+  assert.ok(tool);
+  assert.deepEqual(JSON.parse(tool.handler({ query: 'mail.send' })), {
+    matches: [{
+      serverName: 'mail',
+      serverStatus: 'connected',
+      toolName: 'mail.send',
+      description: 'Send a message',
+      readOnlyHint: false,
+      requireApproval: true
+    }]
+  });
+});
+
+test('web_search saves visited source pills and returns fetched text to the model', async () => {
+  const events = [];
+  let saved = 0;
+  const chat = { activeTurnId: 'turn-web', activities: [] };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {},
+    MAX_COMMAND: 2000,
+    files: {},
+    runCommand() {},
+    guard() {},
+    store: {},
+    saveStore() { saved++; },
+    emit: (...args) => events.push(args),
+    webSearch: {
+      async search(query) {
+        return {
+          query,
+          sources: [{ url: 'https://example.com/news', host: 'example.com', title: 'News', favicon: '' }],
+          pages: [{ url: 'https://example.com/news', title: 'News', description: '', text: 'Article text' }]
+        };
+      }
+    }
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'web_search');
+  assert.ok(tool);
+  const output = JSON.parse(await tool.handler({ query: 'latest news' }, { toolCallId: 'web-1' }));
+  assert.equal(output.query, 'latest news');
+  assert.equal(output.pages[0].text, 'Article text');
+  assert.equal(saved, 1);
+  assert.equal(chat.activities[0].kind, 'web_search');
+  assert.equal(chat.activities[0].turnId, 'turn-web');
+  assert.equal(chat.activities[0].query, 'latest news');
+  assert.equal(chat.activities[0].success, true);
+  assert.equal(events[0][1], 'web_sources');
+  assert.equal(events[0][2].sources[0].host, 'example.com');
+});
 
 test('normalizes only supported visualization elements, tones, and icons', () => {
   const result = normalizeVisualization(sampleVisualization);
@@ -39,8 +122,8 @@ test('normalizes only supported visualization elements, tones, and icons', () =>
   }), /tipe elemen/);
   assert.throws(() => normalizeVisualization({
     ...sampleVisualization,
-    icon: 'javascript'
-  }), /icon visualisasi/);
+    icon: 'javascript<script>'
+  }), /nama icon visualisasi/);
   assert.throws(() => normalizeVisualization({
     ...sampleVisualization,
     elements: [{ type: 'range', label: 'Range', value: 10, min: 20, max: 10, step: 1 }]
@@ -55,7 +138,199 @@ test('normalizes only supported visualization elements, tones, and icons', () =>
   }), /target kontrol/);
 });
 
-test('render_visualization emits and persists a bounded native component spec', () => {
+test('normalizes inline font icons, motion, pie charts, batch essay quizzes, and button actions', () => {
+  const result = normalizeVisualization({
+    title: 'Interactive demo',
+    elements: [
+      { type: 'rich_text', id: 'intro', animation: 'glow', parts: [
+        { type: 'text', text: 'Ready ' },
+        { type: 'icon', icon: 'rocket_launch' }
+      ] },
+      { type: 'pie', id: 'share', title: 'Usage', labels: ['A', 'B'], values: [60, 40] },
+      {
+        type: 'quiz',
+        id: 'q1',
+        questions: [
+          {
+            id: 'addition',
+            type: 'choice',
+            question: '2 + 2?',
+            options: [{ id: 'a', label: '3' }, { id: 'b', label: '4' }],
+            answer: 'b',
+            explanation: 'Basic arithmetic.'
+          },
+          {
+            id: 'explain',
+            type: 'essay',
+            question: 'Explain your reasoning.',
+            rubric: 'Explain the addition correctly.',
+            expectedAnswer: '2 + 2 equals 4.'
+          }
+        ]
+      },
+      { type: 'button', label: 'show intro', action: 'toggle', target: 'intro', animation: 'bounce' }
+    ]
+  });
+  assert.equal(result.elements[0].parts[1].icon, 'rocket_launch');
+  assert.equal(result.elements[0].animation, 'glow');
+  assert.deepEqual(result.elements[1].values, [60, 40]);
+  assert.equal(result.elements[2].questions.length, 2);
+  assert.equal(result.elements[2].questions[0].answer, 'b');
+  assert.equal(result.elements[2].questions[1].rubric, 'Explain the addition correctly.');
+  assert.equal(result.elements[3].target, 'intro');
+  assert.equal(normalizeVisualization({
+    title: 'Markdown',
+    elements: [{ type: 'text', text: '**safe**', markdown: true }]
+  }).elements[0].markdown, true);
+  assert.throws(() => normalizeVisualization({
+    title: 'Invalid motion',
+    elements: [{ type: 'motion', animation: 'javascript', text: 'x' }]
+  }), /animasi visualisasi/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Invalid quiz',
+    elements: [{
+      type: 'quiz', id: 'q1', question: 'Q?',
+      options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+      answer: 'missing'
+    }]
+  }), /jawaban quiz/);
+});
+
+test('normalizes bounded Mermaid diagrams for inline visualization rendering', () => {
+  const code = 'flowchart TD\n  A[Start] --> B[Done]';
+  const result = normalizeVisualization({
+    title: 'Workflow',
+    elements: [{ type: 'diagram', id: 'workflow', code }]
+  });
+  assert.deepEqual(result.elements[0], {
+    type: 'diagram',
+    id: 'workflow',
+    syntax: 'mermaid',
+    code
+  });
+  assert.throws(() => normalizeVisualization({
+    title: 'Missing source',
+    elements: [{ type: 'diagram' }]
+  }), /kode diagram/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Large source',
+    elements: [{ type: 'diagram', code: 'x'.repeat(12001) }]
+  }), /kode diagram/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Complex source',
+    elements: [{ type: 'diagram', code: Array(202).fill('A').join('\n') }]
+  }), /terlalu kompleks/);
+});
+
+test('normalizes SVG source and bounded isolated HTML previews', () => {
+  const svg = '<svg viewBox="0 0 100 50"><circle cx="25" cy="25" r="20"/></svg>';
+  const html = '<main><button>run</button></main>';
+  const result = normalizeVisualization({
+    title: 'Custom previews',
+    elements: [
+      { type: 'svg', code: svg },
+      { type: 'html_render', html },
+      { type: 'html_render', html, height: 480 }
+    ]
+  });
+  assert.deepEqual(result.elements, [
+    { type: 'svg', code: svg },
+    { type: 'html_render', html, height: 320 },
+    { type: 'html_render', html, height: 480 }
+  ]);
+  assert.throws(() => normalizeVisualization({
+    title: 'Missing SVG',
+    elements: [{ type: 'svg' }]
+  }), /kode SVG/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Large SVG',
+    elements: [{ type: 'svg', code: 'x'.repeat(16001) }]
+  }), /kode SVG/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Missing HTML',
+    elements: [{ type: 'html_render' }]
+  }), /kode HTML/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Large HTML',
+    elements: [{ type: 'html_render', html: 'x'.repeat(24001) }]
+  }), /kode HTML/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Oversized HTML preview',
+    elements: [{ type: 'html_render', html, height: 521 }]
+  }), /tinggi preview/);
+});
+
+test('normalizes scoped downloads and public HTTPS media sources', () => {
+  const result = normalizeVisualization({
+    title: 'Assets',
+    elements: [
+      { type: 'download', label: 'download report', path: '/srv/report.pdf' },
+      { type: 'media', sourceType: 'file', path: '/srv/image.png', alt: 'sample', fit: 'cover', mode: 'wallpaper', overlayText: 'hello' },
+      { type: 'media', sourceType: 'url', url: 'https://cdn.example/image.png', height: 240 }
+    ]
+  });
+  assert.equal(result.elements[0].path, '/srv/report.pdf');
+  assert.equal(result.elements[1].fit, 'cover');
+  assert.equal(result.elements[1].mode, 'wallpaper');
+  assert.equal(result.elements[1].overlayText, 'hello');
+  assert.equal(result.elements[2].url, 'https://cdn.example/image.png');
+  assert.throws(() => normalizeVisualization({
+    title: 'Invalid path',
+    elements: [{ type: 'download', label: 'download', path: 'report.pdf' }]
+  }), /path unduhan harus absolut/);
+  assert.throws(() => normalizeVisualization({
+    title: 'Invalid URL',
+    elements: [{ type: 'media', sourceType: 'url', url: 'http://cdn.example/image.png' }]
+  }), /HTTPS/);
+});
+
+test('index_database tools read and write records scoped to the current chat', async () => {
+  const calls = [];
+  const database = {
+    async put(...args) { calls.push(['put', ...args]); return { key: args[1], usedBytes: 16 }; },
+    async get(...args) { calls.push(['get', ...args]); return { key: args[1], content: 'saved text' }; },
+    async list(...args) { calls.push(['list', ...args]); return { entries: [] }; },
+    async search(...args) { calls.push(['search', ...args]); return { matches: [] }; },
+    async remove(...args) { calls.push(['delete', ...args]); return { deleted: true }; }
+  };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() {}, emit() {}, indexDatabase: database
+  });
+  const tool = copilotTools({ id: 'a'.repeat(24) }).find(item => item.name === 'index_database');
+  await tool.handler({ operation: 'put', key: 'quiz/latest', value: 'saved text' });
+  await tool.handler({ operation: 'get', key: 'quiz/latest' });
+  assert.equal(calls[0][1], 'a'.repeat(24));
+  assert.equal(calls[1][1], 'a'.repeat(24));
+  assert.equal(JSON.parse(await tool.handler({ operation: 'get', key: 'quiz/latest' })).content, 'saved text');
+});
+
+test('copilot_memory tool manages shared user memories without exposing saved text in activity args', async () => {
+  const calls = [];
+  const memory = {
+    async put(...args) { calls.push(['put', ...args]); return { key: args[0], usedBytes: 40 }; },
+    async get(...args) { calls.push(['get', ...args]); return { key: args[0], content: 'saved preference' }; },
+    async list(...args) { calls.push(['list', ...args]); return { entries: [] }; },
+    async search(...args) { calls.push(['search', ...args]); return { matches: [] }; },
+    async remove(...args) { calls.push(['delete', ...args]); return { deleted: true }; }
+  };
+  const { cleanDisplayArgs, copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() {}, emit() {}, copilotMemory: memory
+  });
+  const tool = copilotTools({}).find(item => item.name === 'copilot_memory');
+  await tool.handler({ operation: 'put', key: 'preference/language', value: 'use Bahasa Indonesia' });
+  await tool.handler({ operation: 'search', query: 'language' });
+  await tool.handler({ operation: 'get', key: 'preference/language' });
+  await tool.handler({ operation: 'delete', key: 'preference/language' });
+  assert.deepEqual(calls.map(call => call[0]), ['put', 'search', 'get', 'delete']);
+  assert.equal(calls[0][1], 'preference/language');
+  assert.equal(Object.hasOwn(cleanDisplayArgs('copilot_memory', {
+    operation: 'put', key: 'preference/language', value: 'private value'
+  }), 'value'), false);
+});
+
+test('render_visualization emits and persists a bounded native component spec', async () => {
   const events = [];
   let saved = 0;
   const chat = { activeTurnId: 'turn-1', activities: [] };
@@ -72,7 +347,7 @@ test('render_visualization emits and persists a bounded native component spec', 
   const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
   assert.ok(tool);
 
-  const output = tool.handler(sampleVisualization, { toolCallId: 'viz-1' });
+  const output = await tool.handler(sampleVisualization, { toolCallId: 'viz-1' });
   assert.deepEqual(JSON.parse(output), { rendered: true });
   assert.equal(saved, 1);
   assert.equal(chat.activities[0].kind, 'visualization');
@@ -82,7 +357,93 @@ test('render_visualization emits and persists a bounded native component spec', 
   assert.deepEqual(events[0][2].spec, normalizeVisualization(sampleVisualization));
 });
 
-test('render_visualization rolls back when persisting its activity fails', () => {
+test('visualization events hide quiz answer keys while server activity keeps them', async () => {
+  const events = [];
+  const chat = { activities: [] };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() {}, emit: (...args) => events.push(args)
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
+  await tool.handler({
+    title: 'Quiz',
+    elements: [{
+      type: 'quiz',
+      id: 'quiz-1',
+      questions: [{
+        id: 'q1',
+        type: 'essay',
+        question: 'explain',
+        rubric: 'mentions cause',
+        expectedAnswer: 'because',
+        points: 2
+      }]
+    }]
+  }, { toolCallId: 'viz-private' });
+  assert.equal(chat.activities[0].spec.elements[0].questions[0].rubric, 'mentions cause');
+  assert.equal(events[0][2].spec.elements[0].questions[0].rubric, undefined);
+  assert.equal(events[0][2].spec.elements[0].questions[0].expectedAnswer, undefined);
+});
+
+test('render_visualization resolves local files and caches remote media without exposing their paths', async () => {
+  const events = [];
+  const chat = { id: 'a'.repeat(24), activities: [] };
+  const files = {
+    async checkedFile(input) { return { path: input, size: 10 }; }
+  };
+  const mediaStore = {
+    async importRemote() {
+      return {
+        assetId: 'b'.repeat(32),
+        filePath: '/private/copilot-media/image.png',
+        contentType: 'image/png',
+        bytes: 10
+      };
+    },
+    async removeAsset() {}
+  };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files, runCommand() {}, guard() {},
+    store: {}, saveStore() {}, emit: (...args) => events.push(args), mediaStore
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
+  await tool.handler({
+    title: 'Assets',
+    elements: [
+      { type: 'download', label: 'get report', path: '/safe/report.pdf' },
+      { type: 'media', sourceType: 'file', path: '/safe/local.png' },
+      { type: 'media', sourceType: 'url', url: 'https://cdn.example/image.png' }
+    ]
+  }, { toolCallId: 'viz-assets' });
+  assert.equal(chat.activities[0].spec.elements[0].filePath, '/safe/report.pdf');
+  assert.equal(chat.activities[0].spec.elements[1].mediaType, 'image/png');
+  assert.equal(chat.activities[0].spec.elements[2].assetSource, 'cache');
+  assert.equal(events[0][2].spec.elements[0].filePath, undefined);
+  assert.equal(events[0][2].spec.elements[1].filePath, undefined);
+  assert.equal(events[0][2].spec.elements[2].url, undefined);
+});
+
+test('render_visualization removes newly cached media if activity persistence fails', async () => {
+  const removed = [];
+  const chat = { id: 'c'.repeat(24), activities: [] };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() { throw new Error('disk full'); }, emit() {},
+    mediaStore: {
+      async importRemote() { return { assetId: 'd'.repeat(32), contentType: 'image/png' }; },
+      async removeAsset(...args) { removed.push(args); }
+    }
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
+  await assert.rejects(tool.handler({
+    title: 'Remote',
+    elements: [{ type: 'media', sourceType: 'url', url: 'https://cdn.example/image.png' }]
+  }, { toolCallId: 'viz-remote-fail' }), /disk full/);
+  assert.deepEqual(removed, [[chat.id, 'd'.repeat(32)]]);
+  assert.deepEqual(chat.activities, []);
+});
+
+test('render_visualization rolls back when persisting its activity fails', async () => {
   const events = [];
   const chat = { activeTurnId: 'turn-1', activities: [], updatedAt: 123 };
   const { copilotTools } = createCopilotTools({
@@ -96,7 +457,7 @@ test('render_visualization rolls back when persisting its activity fails', () =>
     emit: (...args) => events.push(args)
   });
   const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
-  assert.throws(() => tool.handler(sampleVisualization, { toolCallId: 'viz-fail' }), /disk full/);
+  await assert.rejects(tool.handler(sampleVisualization, { toolCallId: 'viz-fail' }), /disk full/);
   assert.deepEqual(chat.activities, []);
   assert.equal(chat.updatedAt, 123);
   assert.equal(events.length, 0);

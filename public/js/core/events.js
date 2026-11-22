@@ -64,7 +64,11 @@ function wire() {
   $('#copilotDelete').onclick = deleteCopilotChat;
   $('#copilotComposer').addEventListener('submit', sendCopilotMessage);
   window.CopilotMcp.init({ api, toast, confirmD, openOv, closeOv });
-  $('#copilotInput').addEventListener('keydown', e => {
+  const copilotInput = $('#copilotInput');
+  copilotInput.addEventListener('input', handleCopilotMentionInput);
+  copilotInput.addEventListener('blur', () => setTimeout(hideCopilotMentionSuggestions, 140));
+  copilotInput.addEventListener('keydown', e => {
+    if (handleCopilotMentionKeydown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 &&
         !window.matchMedia('(max-width: 680px)').matches) {
       e.preventDefault();

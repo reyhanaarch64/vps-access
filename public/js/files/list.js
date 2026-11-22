@@ -148,11 +148,14 @@ function startAt(p) {
 async function load(p, keepScroll) {
   if (S.view !== 'files') setView('files');
   const top = $('#scroll').scrollTop;
+  const seq = ++S.loadSeq;
   const d = await run(() => api('GET', '/list?path=' + enc(p)));
   if (!d) {
+    if (seq !== S.loadSeq) return;
     if (!S.path && p !== S.home) return load(S.home);
     return;
   }
+  if (seq !== S.loadSeq) return;
   S.path = d.path;
   S.parent = d.parent;
   S.scope = d.scope;

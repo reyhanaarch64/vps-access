@@ -9,6 +9,13 @@ function createCopilotFileTools(deps) {
     return real;
   }
 
+  async function checkedFile(input) {
+    const real = await guard(input);
+    const st = await fsp.stat(real);
+    if (!st.isFile()) throw new Error('path bukan file');
+    return { path: real, size: st.size };
+  }
+
   async function listFiles(input) {
     const dir = await checkedDirectory(input);
     const names = await fsp.readdir(dir);
@@ -88,7 +95,7 @@ function createCopilotFileTools(deps) {
     return JSON.stringify({ ok: true, path: dst });
   }
   return {
-    checkedDirectory, listFiles, readTextFile, writeTextFile, removePath, renamePath
+    checkedDirectory, checkedFile, listFiles, readTextFile, writeTextFile, removePath, renamePath
   };
 }
 

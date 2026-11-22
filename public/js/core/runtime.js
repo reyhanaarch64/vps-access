@@ -1,7 +1,10 @@
 'use strict';
 
 const $ = (s, r) => (r || document).querySelector(s);
-const escHtml = s => String(s).replace(/&/g,"&").replace(/</g,"<").replace(/>/g,">");
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const escHtml = s => String(s).replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
 function h(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -24,7 +27,8 @@ const LS = {
 const S = {
   token: LS.get('vpsacc_token', ''), path: '', parent: null, scope: '/root', home: '/root', items: [],
   sel: new Set(), selecting: false, clip: null, view: 'files', sort: LS.get('vpsacc_sort', 'name'),
-  hidden: LS.get('vpsacc_hidden', '0') === '1', shown: 300, flash: null, sys: null
+  hidden: LS.get('vpsacc_hidden', '0') === '1', shown: 300, flash: null, sys: null,
+  loadSeq: 0, uploading: false
 };
 
 const join = (a, b) => (a === '/' ? '' : a) + '/' + b;

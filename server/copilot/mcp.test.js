@@ -69,7 +69,7 @@ test('redacts headers from connection errors and public settings', () => {
 });
 
 test('MCP approval is per invocation or saved per tool and auto-approval requires explicit readOnly', async () => {
-  const chat = { id: 'chat-1' };
+  const chat = { id: 'chat-1', activeMcpServerRestriction: ['docs'] };
   const events = [];
   const store = {
     mcpServers: [{
@@ -88,6 +88,13 @@ test('MCP approval is per invocation or saved per tool and auto-approval require
     emit: (...args) => events.push(args),
     saveStore: () => { saved++; },
     approvalMs: 1000
+  });
+
+  assert.deepEqual(await handler(chat, {
+    kind: 'mcp', serverName: 'mail', toolName: 'send'
+  }), {
+    kind: 'reject',
+    feedback: 'Panggilan MCP dibatasi oleh mention pengguna ke konektor: docs.'
   });
 
   const pending = handler(chat, {

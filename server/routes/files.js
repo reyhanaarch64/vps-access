@@ -5,6 +5,33 @@ function registerFileRoutes(app, deps) {
     Busboy, pipeline, archiver, extract, MEDIA_RE, rand, eachItem, asList, validName,
     describe, inBlock, lstatOrNull, exists, freeName, batchRes, describeErr, MAX_READ,
     tickets, TICKET_MS, crypto, dirOf } = deps;
+  const archiveJobs = new Map();
+  const MAX_RUNNING_ARCHIVE_JOBS = 2;
+  setInterval(() => {
+    const now = Date.now();
+    for (const [id, job] of archiveJobs) {
+      if (!job.running && now - job.ended > 30 * 60 * 1000) archiveJobs.delete(id);
+    }
+  }, 5 * 60 * 1000).unref();
+
+  function archiveJobView(job) {
+    return {
+      id: job.id,
+      kind: job.kind,
+      running: job.running,
+      progress: job.progress,
+      stage: job.stage,
+      ok: job.ok,
+      failed: job.failed,
+      success: job.running ? null : job.failed.length === 0
+    };
+  }
+
+  app.get('/api/archive/:id', (req, res) => {
+    const job = archiveJobs.get(String(req.params.id));
+    if (!job) throw new HttpError(404, 'job arsip tidak ditemukan atau sudah dihapus');
+    res.json(archiveJobView(job));
+  });
   app.get('/api/list', wrap(async (req, res) => {
     const dir = await guard(req.query.path || SCOPE, { allowBlock: true });
     if (!(await fsp.stat(dir)).isDirectory()) throw new HttpError(400, 'bukan folder');
@@ -78,49 +105,75 @@ function registerFileRoutes(app, deps) {
     res.json({ ok: true, path: real, size: Buffer.byteLength(b.content) });
   }));
 
-  app.post('/api/upload', wrap(async (req, res) => {
+  app.post('/api/upload', wrap(async (req, res, next) => {
     const dir = await guard(req.query.path);
     if (!(await fsp.stat(dir)).isDirectory()) throw new HttpError(400, 'tujuan bukan folder');
     if (!(req.headers['content-type'] || '').startsWith('multipart/form-data')) throw new HttpError(400, 'harus multipart/form-data');
     const overwrite = req.query.overwrite === '1';
     const out = { ok: [], failed: [] };
     const jobs = [];
+    const tempFiles = new Set();
+    const activeStreams = new Set();
     let finished = false;
     const bb = Busboy({ headers: req.headers, defParamCharset: 'utf8' });
     bb.on('file', (field, stream, info) => {
+      activeStreams.add(stream);
+      stream.once('close', () => activeStreams.delete(stream));
       const name = path.basename(String(info.filename || '').replace(/\\/g, '/'));
       if (!validName(name)) { out.failed.push({ path: String(info.filename), error: 'nama file tidak valid' }); stream.resume(); return; }
       const target = path.join(dir, name);
-      let cur = null;
-      try { cur = fs.lstatSync(target); } catch (e) { /* belum ada */ }
-      if (cur && (!overwrite || cur.isDirectory())) {
-        out.failed.push({ path: name, error: cur.isDirectory() ? 'ada folder bernama sama' : 'sudah ada' });
-        stream.resume();
-        return;
-      }
       const tmp = path.join(dir, '.vpsacc-' + rand() + '.tmp');
+      tempFiles.add(tmp);
       jobs.push(
-        pipeline(stream, fs.createWriteStream(tmp, { mode: 0o644 }))
-          .then(() => fsp.rename(tmp, target))
-          .then(() => { out.ok.push(name); })
+        (async () => {
+          const cur = await lstatOrNull(target);
+          if (cur && (!overwrite || cur.isDirectory())) {
+            stream.resume();
+            await fsp.rm(tmp, { force: true });
+            tempFiles.delete(tmp);
+            out.failed.push({ path: name, error: cur.isDirectory() ? 'ada folder bernama sama' : 'sudah ada' });
+            return;
+          }
+          await pipeline(stream, fs.createWriteStream(tmp, { flags: 'wx', mode: 0o644 }));
+          await fsp.rename(tmp, target);
+          tempFiles.delete(tmp);
+          out.ok.push(name);
+        })()
           .catch(async e => {
             await fsp.rm(tmp, { force: true });
+            tempFiles.delete(tmp);
             out.failed.push({ path: name, error: describeErr(e).msg });
           })
       );
     });
-    bb.on('error', async () => {
+    const finish = async error => {
       if (finished) return;
       finished = true;
       await Promise.allSettled(jobs);
-      if (!res.headersSent) res.status(400).json({ error: 'upload gagal atau terputus' });
+      if (error || req.aborted || !req.complete) {
+        await Promise.all([...tempFiles].map(tmp => fsp.rm(tmp, { force: true })));
+        if (!res.headersSent && !res.destroyed) {
+          res.status(400).json({ error: 'upload terputus sebelum semua data diterima' });
+        }
+        return;
+      }
+      if (!res.headersSent && !res.destroyed) res.json(batchRes(out));
+    };
+    const interrupt = error => {
+      for (const stream of activeStreams) stream.destroy(error);
+      if (!bb.destroyed) bb.destroy();
+      finish(error).catch(next);
+    };
+    bb.on('error', interrupt);
+    bb.on('close', () => {
+      if (req.aborted || !req.complete) {
+        interrupt(new Error('request upload terputus'));
+        return;
+      }
+      finish(null).catch(next);
     });
-    bb.on('close', async () => {
-      if (finished) return;
-      finished = true;
-      await Promise.allSettled(jobs);
-      res.json(batchRes(out));
-    });
+    req.on('aborted', () => interrupt(new Error('request upload terputus')));
+    req.on('error', interrupt);
     req.pipe(bb);
   }));
 
@@ -210,7 +263,11 @@ function registerFileRoutes(app, deps) {
   app.post('/api/mkdir', wrap(async (req, res) => {
     const b = req.body || {};
     const r = await eachItem(asList(b.paths || b.path), async p => {
-      const real = await guard(p);
+      if (typeof p !== 'string' || !validName(path.basename(p))) {
+        throw new HttpError(400, 'nama folder tidak valid');
+      }
+      const real = await guard(p, { follow: false });
+      if (await exists(real)) throw new HttpError(409, 'folder atau file bernama sama sudah ada');
       await fsp.mkdir(real, { recursive: true });
       return real;
     });
@@ -257,58 +314,107 @@ function registerFileRoutes(app, deps) {
 
   app.post('/api/zip', wrap(async (req, res) => {
     const b = req.body || {};
-    const srcs = [];
-    for (const p of asList(b.paths)) srcs.push(await guard(p, { follow: false }));
-    const names = srcs.map(s => path.basename(s));
-    if (new Set(names).size !== names.length) throw new HttpError(400, 'ada nama item yang kembar');
-    let outIn = b.out ? String(b.out) : path.join(path.dirname(srcs[0]), (srcs.length === 1 ? names[0] : 'arsip') + '.zip');
-    if (!/\.zip$/i.test(outIn)) outIn += '.zip';
-    let out = await guard(outIn, { follow: false });
-    if (!(await fsp.stat(path.dirname(out))).isDirectory()) throw new HttpError(400, 'folder tujuan tidak ada');
-    if (await exists(out)) {
-      const ext = path.extname(out);
-      const base = out.slice(0, out.length - ext.length);
-      for (let i = 2; await exists(out); i++) out = base + ' (' + i + ')' + ext;
+    if ([...archiveJobs.values()].filter(job => job.running).length >= 2) {
+      throw new HttpError(429, 'terlalu banyak arsip yang sedang diproses');
     }
-    const tmp = path.join(path.dirname(out), '.vpsacc-' + rand() + '.tmp');
-    const archive = archiver('zip', { zlib: { level: 6 } });
-    const ws = fs.createWriteStream(tmp);
-    const done = new Promise((ok, bad) => { ws.on('close', ok); ws.on('error', bad); archive.on('error', bad); });
-    archive.on('warning', () => {});
-    archive.pipe(ws);
-    try {
-      const skip = p => p === tmp || p === out;
-      for (let i = 0; i < srcs.length; i++) await addTree(archive, srcs[i], names[i], skip);
-      await archive.finalize();
-      await done;
-      await fsp.rename(tmp, out);
-    } catch (e) {
-      ws.destroy();
-      await fsp.rm(tmp, { force: true });
-      throw e;
-    }
-    res.json({ ok: true, path: out, size: (await fsp.stat(out)).size });
+    const job = {
+      id: rand(), kind: 'zip', running: true, progress: 0,
+      stage: 'Menyiapkan arsip', ok: [], failed: [], ended: 0
+    };
+    archiveJobs.set(job.id, job);
+    setImmediate(async () => {
+      let tmp = null;
+      let ws = null;
+      try {
+        const srcs = [];
+        for (const p of asList(b.paths)) srcs.push(await guard(p, { follow: false }));
+        const names = srcs.map(s => path.basename(s));
+        if (new Set(names).size !== names.length) throw new HttpError(400, 'ada nama item yang kembar');
+        let outIn = b.out ? String(b.out) : path.join(path.dirname(srcs[0]), (srcs.length === 1 ? names[0] : 'arsip') + '.zip');
+        if (!/\.zip$/i.test(outIn)) outIn += '.zip';
+        let out = await guard(outIn, { follow: false });
+        if (!(await fsp.stat(path.dirname(out))).isDirectory()) throw new HttpError(400, 'folder tujuan tidak ada');
+        if (await exists(out)) {
+          const ext = path.extname(out);
+          const base = out.slice(0, out.length - ext.length);
+          for (let i = 2; await exists(out); i++) out = base + ' (' + i + ')' + ext;
+        }
+        tmp = path.join(path.dirname(out), '.vpsacc-' + rand() + '.tmp');
+        const archive = archiver('zip', { zlib: { level: 6 } });
+        archive.on('progress', data => {
+          if (data && data.entries && data.entries.processed && data.entries.total) {
+            job.progress = Math.max(job.progress, Math.round(data.entries.processed / data.entries.total * 95));
+          }
+        });
+        ws = fs.createWriteStream(tmp);
+        const done = new Promise((ok, bad) => {
+          ws.on('close', ok);
+          ws.on('error', bad);
+          archive.on('error', bad);
+        });
+        archive.pipe(ws);
+        const skip = p => p === tmp || p === out;
+        job.stage = 'Mengompres ' + path.basename(out);
+        for (let i = 0; i < srcs.length; i++) await addTree(archive, srcs[i], names[i], skip);
+        await archive.finalize();
+        await done;
+        await fsp.rename(tmp, out);
+        job.ok = [out];
+        job.progress = 100;
+        job.stage = 'Arsip selesai';
+      } catch (e) {
+        if (ws) ws.destroy();
+        if (tmp) await fsp.rm(tmp, { force: true });
+        job.failed = [{ path: b.out || 'arsip.zip', error: describeErr(e).msg }];
+        job.progress = 100;
+        job.stage = 'Pembuatan arsip gagal';
+      }
+      job.running = false;
+      job.ended = Date.now();
+    });
+    res.json({ id: job.id, running: true, kind: 'zip' });
   }));
 
   app.post('/api/unzip', wrap(async (req, res) => {
     const b = req.body || {};
     const toDir = b.to ? await guard(b.to) : null;
     const sub = b.subfolder !== false;
-    const r = await eachItem(asList(b.paths), async p => {
-      const zip = await guard(p);
-      if (!(await fsp.stat(zip)).isFile()) throw new HttpError(400, 'bukan file');
-      const base = toDir || path.dirname(zip);
-      const dest = await guard(sub ? path.join(base, path.basename(zip).replace(/\.zip$/i, '') || 'hasil') : base);
-      if (sub && !b.overwrite && (await exists(dest))) throw new HttpError(409, 'folder tujuan sudah ada');
-      await fsp.mkdir(dest, { recursive: true });
-      try {
-        await extract(zip, { dir: dest });
-      } catch (e) {
-        throw new HttpError(400, 'gagal ekstrak: ' + e.message);
-      }
-      return dest;
+    const paths = asList(b.paths);
+    if ([...archiveJobs.values()].filter(job => job.running).length >= 2) {
+      throw new HttpError(429, 'terlalu banyak ekstraksi berjalan');
+    }
+    const job = {
+      id: rand(), kind: 'unzip', running: true, progress: 0,
+      stage: 'Menyiapkan ekstraksi', ok: [], failed: [], ended: 0
+    };
+    archiveJobs.set(job.id, job);
+    setImmediate(async () => {
+      let processed = 0;
+      const r = await eachItem(paths, async p => {
+        processed++;
+        const zip = await guard(p);
+        if (!(await fsp.stat(zip)).isFile()) throw new HttpError(400, 'bukan file');
+        const base = toDir || path.dirname(zip);
+        const dest = await guard(sub ? path.join(base, path.basename(zip).replace(/\.zip$/i, '') || 'hasil') : base);
+        if (sub && !b.overwrite && (await exists(dest))) throw new HttpError(409, 'folder tujuan sudah ada');
+        await fsp.mkdir(dest, { recursive: true });
+        job.stage = 'Mengekstrak ' + path.basename(zip);
+        job.progress = Math.round(processed / paths.length * 90);
+        try {
+          await extract(zip, { dir: dest });
+        } catch (e) {
+          throw new HttpError(400, 'gagal ekstrak: ' + e.message);
+        }
+        return dest;
+      });
+      job.ok = r.ok;
+      job.failed = r.failed;
+      job.progress = 100;
+      job.stage = r.failed.length ? 'Ekstraksi selesai dengan gagal' : 'Ekstraksi selesai';
+      job.running = false;
+      job.ended = Date.now();
     });
-    res.json(batchRes(r));
+    res.json({ id: job.id, running: true, kind: 'unzip' });
   }));
 
   app.get('/api/search', wrap(async (req, res) => {

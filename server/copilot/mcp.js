@@ -160,6 +160,15 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
     if (!request || request.kind !== 'mcp') {
       return Promise.resolve({ kind: 'reject', feedback: 'Permission request ini tidak didukung panel.' });
     }
+    const restrictedServers = chat && Array.isArray(chat.activeMcpServerRestriction)
+      ? chat.activeMcpServerRestriction
+      : [];
+    if (restrictedServers.length && !restrictedServers.includes(request.serverName)) {
+      return Promise.resolve({
+        kind: 'reject',
+        feedback: 'Panggilan MCP dibatasi oleh mention pengguna ke konektor: ' + restrictedServers.join(', ') + '.'
+      });
+    }
     const server = store.mcpServers.find(item => item.name === request.serverName);
     const tool = server && server.tools.find(item => item.name === request.toolName);
     if (!server) {

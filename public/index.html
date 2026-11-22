@@ -29,7 +29,7 @@
 <link rel="stylesheet" href="/css/terminal/terminal.css">
 <link rel="stylesheet" href="/css/processes/processes.css">
 <link rel="stylesheet" href="/css/files/search-filters.css">
-<link rel="stylesheet" href="/css/copilot/copilot.css">
+<link rel="stylesheet" href="/css/copilot/copilot.css?v=20261122-0129">
 </head>
 <body data-host="{{HOSTNAME}}">
 <div id="bar" class="loadbar hidden"></div>
@@ -72,25 +72,30 @@
     </div>
     <div id="termXterm" class="term-xterm"></div>
     <div id="termKeys" class="term-keybar">
-      <button class="term-key" data-key="ESC" type="button">esc</button>
-      <button class="term-key" data-key="TAB" type="button">tab</button>
       <button class="term-key modifier" data-key="CTRL" type="button">ctrl</button>
       <button class="term-key modifier" data-key="ALT" type="button">alt</button>
-      <button class="term-key" data-key="C-X" type="button">^x</button>
-      <button class="term-key" data-key="C-O" type="button">^o</button>
-      <button class="term-key" data-key="C-W" type="button">^w</button>
-      <button class="term-key" data-key="C-G" type="button">^g</button>
-      <button class="term-key" data-key="C-C" type="button">^c</button>
-      <button class="term-key" data-key="C-Z" type="button">^z</button>
-      <button class="term-key" data-key="C-D" type="button">^d</button>
-      <button class="term-key" data-key="HOME" type="button">home</button>
-      <button class="term-key" data-key="END" type="button">end</button>
-      <button class="term-key" data-key="PGUP" type="button">pgup</button>
-      <button class="term-key" data-key="PGDN" type="button">pgdn</button>
       <button class="term-key" data-key="UP" type="button">↑</button>
       <button class="term-key" data-key="DOWN" type="button">↓</button>
       <button class="term-key" data-key="LEFT" type="button">←</button>
       <button class="term-key" data-key="RIGHT" type="button">→</button>
+      <button class="term-key" data-key="ESC" type="button">esc</button>
+      <button class="term-key" data-key="TAB" type="button">tab</button>
+      <button class="term-key" data-key="HOME" type="button">home</button>
+      <button class="term-key" data-key="END" type="button">end</button>
+      <button class="term-key" data-key="PGUP" type="button">pgup</button>
+      <button class="term-key" data-key="PGDN" type="button">pgdn</button>
+      <button class="term-key" data-key="F1" type="button">f1</button>
+      <button class="term-key" data-key="F2" type="button">f2</button>
+      <button class="term-key" data-key="F3" type="button">f3</button>
+      <button class="term-key" data-key="F4" type="button">f4</button>
+      <button class="term-key" data-key="F5" type="button">f5</button>
+      <button class="term-key" data-key="F6" type="button">f6</button>
+      <button class="term-key" data-key="F7" type="button">f7</button>
+      <button class="term-key" data-key="F8" type="button">f8</button>
+      <button class="term-key" data-key="F9" type="button">f9</button>
+      <button class="term-key" data-key="F10" type="button">f10</button>
+      <button class="term-key" data-key="F11" type="button">f11</button>
+      <button class="term-key" data-key="F12" type="button">f12</button>
     </div>
     <div id="termStatus" class="term-status">belum ada terminal</div>
   </section>
@@ -176,7 +181,10 @@
             <button id="copilotMcpManage" type="button"><span class="ms">hub</span><span>MCP server</span></button>
           </div>
         </div>
-        <textarea id="copilotInput" rows="2" placeholder="Ketik pesan untuk Copilot…" autocomplete="off"></textarea>
+        <div class="copilot-input-wrap">
+          <textarea id="copilotInput" rows="2" placeholder="Ketik pesan untuk Copilot… ketik @ untuk penyebutan" autocomplete="off" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="copilotMentionList" aria-expanded="false"></textarea>
+          <div id="copilotMentionList" class="copilot-mention-list hidden" role="listbox" aria-label="Penyebutan Copilot" hidden></div>
+        </div>
         <button id="copilotSend" class="copilot-send" type="submit" title="Kirim" aria-label="Kirim"><span class="ms">send</span></button>
         <div class="copilot-policy">Mode inspeksi cepat: command inspeksi tertentu berjalan tanpa konfirmasi. Command lainnya perlu persetujuan.</div>
       </form>
@@ -255,7 +263,9 @@
 <script defer src="/js/terminal/sessions.js"></script>
 <script defer src="/js/core/theme-ui.js"></script>
 <script defer src="/js/packages/packages.js"></script>
-<script defer src="/js/copilot/copilot.js"></script>
+<script defer src="/js/copilot/mermaid-loader.js"></script>
+<script defer src="/js/copilot/html-renderer.js?v=20261122-0129"></script>
+<script defer src="/js/copilot/copilot.js?v=20261122-0159"></script>
 <script defer src="/js/processes/processes.js"></script>
 <script defer src="/js/core/events.js"></script>
 <script defer src="/js/files/types.js"></script>
