@@ -330,6 +330,37 @@ test('copilot_memory tool manages shared user memories without exposing saved te
   }), 'value'), false);
 });
 
+test('uploaded file tools list, read, extract, and delete by opaque file id', async () => {
+  const calls = [];
+  const fileStore = {
+    list(options) { calls.push(['list', options]); return { files: [{ id: 'a'.repeat(32) }] }; },
+    async readText(id) { calls.push(['read', id]); return JSON.stringify({ id, content: 'hello' }); },
+    async extractArchive(id, destination) { calls.push(['extract', id, destination]); return '{"ok":true}'; },
+    async remove(id) { calls.push(['remove', id]); return '{"ok":true}'; }
+  };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() {}, emit() {}, fileStore
+  });
+  const tools = copilotTools({});
+  assert.deepEqual(tools.filter(tool => tool.name.includes('uploaded')).map(tool => tool.name), [
+    'list_uploaded_files', 'read_uploaded_text', 'extract_uploaded_archive', 'delete_uploaded_file'
+  ]);
+  assert.deepEqual(JSON.parse(await tools.find(tool => tool.name === 'list_uploaded_files')
+    .handler({ category: 'text' })), { files: [{ id: 'a'.repeat(32) }] });
+  assert.equal(JSON.parse(await tools.find(tool => tool.name === 'read_uploaded_text')
+    .handler({ id: 'a'.repeat(32) })).content, 'hello');
+  await tools.find(tool => tool.name === 'extract_uploaded_archive')
+    .handler({ id: 'b'.repeat(32), destination: '/root' });
+  await tools.find(tool => tool.name === 'delete_uploaded_file').handler({ id: 'c'.repeat(32) });
+  assert.deepEqual(calls, [
+    ['list', { category: 'text' }],
+    ['read', 'a'.repeat(32)],
+    ['extract', 'b'.repeat(32), '/root'],
+    ['remove', 'c'.repeat(32)]
+  ]);
+});
+
 test('render_visualization emits and persists a bounded native component spec', async () => {
   const events = [];
   let saved = 0;

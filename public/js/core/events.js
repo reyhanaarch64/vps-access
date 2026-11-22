@@ -60,10 +60,24 @@ function wire() {
   $('#copilotLogin').onclick = startCopilotLogin;
   $('#copilotLoginCopy').onclick = () => copyText($('#copilotLoginCode').textContent)
     .then(() => toast('Kode verifikasi disalin'), () => toast('Gagal menyalin kode', 'err'));
-  $('#copilotSettings').onclick = openCopilotSettings;
+  $('#copilotHomeSettings').onclick = openCopilotSettings;
+  $('#copilotChatSettings').onclick = openCopilotSettings;
+  $('#copilotSettingsBack').onclick = () => showCopilotScreen('home');
+  $('#copilotTabMenuButton').onclick = toggleCopilotTabDrawer;
+  $('#copilotTabMenuClose').onclick = closeCopilotTabDrawer;
+  $('#copilotTabBackdrop').onclick = closeCopilotTabDrawer;
+  $('#copilotTabDrawer').addEventListener('click', event => {
+    const button = event.target.closest('[data-copilot-view]');
+    if (button) navigateFromCopilotHome(button.dataset.copilotView);
+  });
   $('#copilotDelete').onclick = deleteCopilotChat;
   $('#copilotComposer').addEventListener('submit', sendCopilotMessage);
   window.CopilotMcp.init({ api, toast, confirmD, openOv, closeOv });
+  $('#copilotFileUpload').onclick = () => {
+    $('#copilotPlusMenu').classList.add('hidden');
+    $('#copilotFilePicker').click();
+  };
+  $('#copilotFilePicker').addEventListener('change', uploadCopilotFiles);
   const copilotInput = $('#copilotInput');
   copilotInput.addEventListener('input', handleCopilotMentionInput);
   copilotInput.addEventListener('blur', () => setTimeout(hideCopilotMentionSuggestions, 140));
@@ -75,7 +89,11 @@ function wire() {
       $('#copilotComposer').requestSubmit();
     }
   });
-  $('#copilotShowList').onclick = () => $('#copilotSidebar').classList.remove('closed');
+  $('#copilotShowList').onclick = () => {
+    showCopilotScreen('home');
+    renderCopilotChats();
+    updateCopilotControls();
+  };
   initPackages();
   $('#tabAdd').onclick = () => { setView('files'); addSheet(); };
   $('#btnMenu').onclick = menuSheet;

@@ -80,6 +80,7 @@ function render() {
 
 function chrome() {
   const files = S.view === 'files';
+  const copilotTabsHidden = S.view === 'copilot' && CP.hideTabMenu;
   $('#scroll').classList.toggle('hidden', !files);
   $('#terminalView').classList.toggle('hidden', S.view !== 'terminal');
   $('#processView').classList.toggle('hidden', S.view !== 'processes');
@@ -106,7 +107,8 @@ function chrome() {
     sel.textContent = 'Pilih';
     $('#navTitle').textContent = files ? baseOf(S.path) : ({ terminal: 'Terminal', processes: 'Proses', packages: 'Package', copilot: 'Copilot' }[S.view] || '');
   }
-  $('#tabbar').classList.toggle('hidden', S.selecting && files);
+  $('#tabbar').classList.toggle('hidden', (S.selecting && files) || copilotTabsHidden);
+  document.body.classList.toggle('copilot-tabs-hidden', copilotTabsHidden);
   const sb = $('#selbar');
   sb.classList.toggle('hidden', !S.selecting || !files);
   sb.classList.toggle('none', S.sel.size === 0);

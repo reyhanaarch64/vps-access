@@ -3,8 +3,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const test = require('node:test');
 const registerCopilotChatRoutes = require('./chats');
+const buildTimeContext = registerCopilotChatRoutes.buildTimeContext;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -28,24 +30,184 @@ function createRouteHarness(chat, options = {}) {
     MAX_FILE: 1024 * 1024,
     path,
     fsp: fs,
-    store: { chats: [chat] },
+    store: { chats: [chat], mcpServers: [] },
     createChatRecord: async () => chat,
     getChat: () => chat,
     approvals: new Map(),
     getClient: async () => ({}),
-    sessions: new Map(),
+    sessions: options.sessions || new Map(),
     saveStore: options.saveStore || (() => {}),
     emit: (...args) => options.events && options.events.push(args),
-    getSession: async () => ({}),
+    getSession: async () => options.session || ({}),
     crypto: require('node:crypto'),
     assertSessionConfigReady() {},
     indexDatabase: options.indexDatabase,
+    fileStore: options.fileStore,
     mediaStore: options.mediaStore,
     tickets: options.tickets,
     TICKET_MS: options.TICKET_MS
   });
   return routes;
 }
+
+test('time context is opt-in and not added to legacy chats', () => {
+  const sentAt = Date.parse('2026-11-22T03:27:23Z');
+  const legacy = { timeContextEnabled: false, messages: [] };
+  assert.equal(buildTimeContext(legacy, sentAt, -420), '');
+
+  const chat = {
+    timeContextEnabled: true,
+    messages: [{ role: 'user', content: 'previous', at: sentAt - 90 * 60000 }]
+  };
+  const context = buildTimeContext(chat, sentAt, -420);
+  assert.match(context, /^\[time_context\]/);
+  assert.match(context, /sent_at_local: 2026-11-22 10:27/);
+  assert.match(context, /timezone_offset_minutes: -420/);
+  assert.match(context, /gap_since_previous_user_message: 1 jam 30 menit/);
+  assert.match(context, /\[\/time_context\]\s*$/);
+});
+
+test('message sends attach images and documents but only reference stored videos and archives', async () => {
+  const chat = {
+    id: 'a'.repeat(24),
+    title: 'Chat baru',
+    messages: [],
+    activities: [],
+    running: false
+  };
+  const files = new Map([
+    ['1'.repeat(32), { id: '1'.repeat(32), chatId: chat.id, originalName: 'photo.png', category: 'images', mimeType: 'image/png', size: 12, available: true, path: '/copilot/files/images/photo.png' }],
+    ['2'.repeat(32), { id: '2'.repeat(32), chatId: chat.id, originalName: 'bundle.zip', category: 'archives', mimeType: 'application/zip', size: 20, available: true, path: '/copilot/files/archives/bundle.zip' }],
+    ['3'.repeat(32), { id: '3'.repeat(32), chatId: chat.id, originalName: 'clip.mp4', category: 'videos', mimeType: 'video/mp4', size: 30, available: true, path: '/copilot/files/videos/clip.mp4' }]
+  ]);
+  const sent = [];
+  const session = { async send(payload) { sent.push(payload); } };
+  const routes = createRouteHarness(chat, {
+    session,
+    fileStore: {
+      async getPath(id) { return files.get(id) || null; },
+      get(id) { return files.get(id) || null; }
+    }
+  });
+  const response = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(value) { this.value = value; } };
+  await routes.get('POST /api/copilot/chats/:id/messages')({
+    params: { id: chat.id },
+    body: { message: '', fileIds: [...files.keys()] }
+  }, response);
+
+  assert.equal(response.statusCode, 202);
+  assert.deepEqual(sent[0].attachments, [{
+    type: 'file', path: '/copilot/files/images/photo.png', displayName: 'photo.png'
+  }]);
+  assert.match(sent[0].prompt, /bundle\.zip/);
+  assert.match(sent[0].prompt, /jangan mengklaim sudah menonton/);
+  assert.equal(chat.messages[0].files.length, 3);
+});
+
+test('a stopped response is included as incomplete context in the next user prompt', async () => {
+  const chat = {
+    id: 's'.repeat(24), title: 'Chat baru', messages: [], activities: [], running: false,
+    pendingUserStopContext: { at: Date.now(), turnId: 'stopped-turn' }
+  };
+  let prompt;
+  const routes = createRouteHarness(chat, {
+    session: { async send(payload) { prompt = payload.prompt; } }
+  });
+  const response = { status(code) { this.statusCode = code; return this; }, json(value) { this.value = value; } };
+  await routes.get('POST /api/copilot/chats/:id/messages')({
+    params: { id: chat.id }, body: { message: 'lanjutkan dari bagian tadi', fileIds: [] }
+  }, response);
+
+  assert.equal(response.statusCode, 202);
+  assert.match(prompt, /The user stopped your previous response before it was complete/);
+  assert.match(prompt, /Its last text is partial, not a completed answer/);
+  assert.equal(chat.pendingUserStopContext, null);
+});
+
+test('stop endpoint asks the active session to abort and records the user stop request', async () => {
+  const chat = { id: 't'.repeat(24), running: true, stopRequested: false };
+  let aborts = 0;
+  const session = { async abort() { aborts++; } };
+  const routes = createRouteHarness(chat, {
+    sessions: new Map([[chat.id, session]])
+  });
+  const response = { json(value) { this.value = value; } };
+  await routes.get('POST /api/copilot/chats/:id/stop')({
+    params: { id: chat.id }
+  }, response);
+
+  assert.equal(aborts, 1);
+  assert.equal(chat.stopRequested, true);
+  assert.deepEqual(response.value, { ok: true, running: true });
+});
+
+test('Copilot file upload endpoint streams one multipart file into private storage', async () => {
+  const chat = { id: 'a'.repeat(24) };
+  let stored = null;
+  const routes = createRouteHarness(chat, {
+    fileStore: {
+      async add(chatId, name, stream) {
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        stored = { chatId, name, content: Buffer.concat(chunks).toString('utf8') };
+        return { id: 'f'.repeat(32), originalName: name, category: 'text', available: true };
+      }
+    }
+  });
+  const boundary = 'copilot-test-boundary';
+  const request = Readable.from([
+    '--' + boundary + '\r\n' +
+      'Content-Disposition: form-data; name="file"; filename="note.txt"\r\n' +
+      'Content-Type: text/plain\r\n\r\nhello\r\n' +
+      '--' + boundary + '--\r\n'
+  ]);
+  request.headers = { 'content-type': 'multipart/form-data; boundary=' + boundary };
+  request.params = { id: chat.id };
+  const response = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.value = value; }
+  };
+  await routes.get('POST /api/copilot/chats/:id/files')(request, response);
+  assert.equal(response.statusCode, 201);
+  assert.deepEqual(stored, { chatId: chat.id, name: 'note.txt', content: 'hello' });
+  assert.equal(response.value.file.id, 'f'.repeat(32));
+});
+
+test('video stream tickets allow authenticated browser playback without buffering the whole file', async () => {
+  const chat = { id: 'a'.repeat(24) };
+  const tickets = new Map();
+  const file = {
+    id: 'v'.repeat(32), chatId: chat.id, category: 'videos', originalName: 'clip.mp4',
+    mimeType: 'video/mp4', available: true, path: '/copilot/files/videos/clip.mp4'
+  };
+  const routes = createRouteHarness(chat, {
+    tickets,
+    fileStore: { async getPath(id) { return id === file.id ? file : null; } }
+  });
+  let ticketResponse;
+  await routes.get('POST /api/copilot/files/:id/stream-ticket')({
+    params: { id: file.id }
+  }, { json(value) { ticketResponse = value; } });
+  const ticketId = ticketResponse.url.slice('/copilot-media/'.length);
+  assert.match(ticketId, /^[a-f0-9]{32}$/);
+  assert.equal(tickets.get(ticketId).fileId, file.id);
+
+  const response = {
+    headers: {},
+    set(name, value) { this.headers[name] = value; return this; },
+    type(value) { this.mimeType = value; return this; },
+    sendFile(filePath, options, callback) {
+      this.filePath = filePath;
+      this.options = options;
+      callback();
+    }
+  };
+  await routes.get('GET /copilot-media/:ticket')({ params: { ticket: ticketId } }, response);
+  assert.equal(response.filePath, file.path);
+  assert.equal(response.mimeType, 'video/mp4');
+  assert.match(response.headers['Content-Security-Policy'], /media-src 'self'/);
+});
 
 test('batch quiz submission saves private keys and responses for Copilot review', async () => {
   const chat = {

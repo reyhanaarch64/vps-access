@@ -516,7 +516,7 @@ function getQuizQuestions(quiz) {
 }
 
 function createCopilotTools(deps) {
-  const { SAFE_COMMANDS, MAX_COMMAND, files, runCommand, guard, store, saveStore, emit, webSearch, indexDatabase, mediaStore, copilotMemory } = deps;
+  const { SAFE_COMMANDS, MAX_COMMAND, files, runCommand, guard, store, saveStore, emit, webSearch, indexDatabase, mediaStore, copilotMemory, fileStore } = deps;
   const { checkedDirectory, checkedFile, listFiles, readTextFile, writeTextFile, removePath, renamePath } = files;
   function cleanDisplayArgs(toolName, args) {
     if (!args || typeof args !== 'object') return {};
@@ -580,6 +580,49 @@ function createCopilotTools(deps) {
         parameters: jsonSchema({ path: { type: 'string' }, newName: { type: 'string' } }, ['path', 'newName']),
         handler: ({ path: input, newName }) => { assertToolAvailable(); return renamePath(input, newName); }
       }),
+      ...(fileStore ? [
+        defineTool('list_uploaded_files', {
+          ...base,
+          description: 'List uploaded Copilot files in pages of up to 500, with ids, original names, categories, and availability. If nextOffset is not null, call again with that offset. These files are separate from the configured VPS filesystem.',
+          parameters: jsonSchema({
+            category: { type: 'string', enum: ['images', 'videos', 'text', 'documents', 'archives'] },
+            offset: { type: 'integer', minimum: 0 },
+            limit: { type: 'integer', minimum: 1, maximum: 500 }
+          }, []),
+          handler: async ({ category, offset, limit }) => {
+            assertToolAvailable();
+            return JSON.stringify(await fileStore.list({
+              ...(category ? { category } : {}),
+              ...(offset !== undefined ? { offset } : {}),
+              ...(limit !== undefined ? { limit } : {})
+            }));
+          }
+        }),
+        defineTool('read_uploaded_text', {
+          ...base,
+          description: 'Read an uploaded UTF-8 text or source-code file by its id. Output is bounded; binary files and documents must be handled through their attachment.',
+          parameters: jsonSchema({ id: { type: 'string', pattern: '^[a-f0-9]{32}$' } }, ['id']),
+          handler: ({ id }) => { assertToolAvailable(); return fileStore.readText(id); }
+        }),
+        defineTool('extract_uploaded_archive', {
+          ...base,
+          description: 'Extract a user-uploaded ZIP only when explicitly requested. The destination must be inside the configured filesystem scope. Existing files are never overwritten; colliding names are renamed automatically. Unsafe paths and symlinks are rejected; extraction is limited to 10,000 files and 2 GiB.',
+          parameters: jsonSchema({
+            id: { type: 'string', pattern: '^[a-f0-9]{32}$', description: 'Id from list_uploaded_files.' },
+            destination: { type: 'string', description: 'Existing destination directory inside the configured scope; defaults to the scope root.' }
+          }, ['id']),
+          handler: ({ id, destination }) => {
+            assertToolAvailable();
+            return fileStore.extractArchive(id, destination);
+          }
+        }),
+        defineTool('delete_uploaded_file', {
+          ...base,
+          description: 'Permanently delete a user-uploaded file by id. Do this only when the user explicitly asks to delete that uploaded file.',
+          parameters: jsonSchema({ id: { type: 'string', pattern: '^[a-f0-9]{32}$' } }, ['id']),
+          handler: ({ id }) => { assertToolAvailable(); return fileStore.remove(id); }
+        })
+      ] : []),
       defineTool('find_mcp_tools', {
         ...base,
         description: 'Search the saved catalog of configured MCP tools by approximate name or description. Use when the user asks for an MCP tool but its connector or exact tool name is unclear. This only searches catalog metadata; it never calls the MCP server.',

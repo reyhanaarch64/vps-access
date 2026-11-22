@@ -126,8 +126,11 @@ async function api(method, url, body, o) {
   o = o || {};
   const opt = { method, headers: { Authorization: 'Bearer ' + S.token }, signal: o.signal };
   if (body !== undefined) {
-    opt.headers['Content-Type'] = 'application/json';
-    opt.body = JSON.stringify(body);
+    if (body instanceof FormData) opt.body = body;
+    else {
+      opt.headers['Content-Type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
   }
   let r;
   try {

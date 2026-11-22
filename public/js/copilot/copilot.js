@@ -3,6 +3,8 @@
 function setView(view) {
   if (S.selecting) { S.selecting = false; S.sel.clear(); }
   S.view = view;
+  if (view === 'copilot') showCopilotScreen('home');
+  else closeCopilotTabDrawer();
   chrome();
   if (processPollTimer) { clearInterval(processPollTimer); processPollTimer = null; }
   if (CP.pollTimer) { clearInterval(CP.pollTimer); CP.pollTimer = null; }
@@ -20,20 +22,327 @@ function setView(view) {
     processPollTimer = setInterval(() => { if (S.view === 'processes') refreshProcesses(); }, 2500);
   } else if (view === 'copilot') {
     loadCopilot();
-    CP.pollTimer = setInterval(copilotPoll, 350);
+    CP.pollTimer = setInterval(() => {
+      if (CP.screen === 'chat') copilotPoll();
+      else if (CP.screen === 'home') refreshCopilotHome();
+    }, 350);
   }
 }
 
 const CP = {
   chats: [], active: LS.get('vpsacc_copilot_active', null), after: 0, replayUntil: 0, replayAssistantThroughSeq: 0, pollTimer: null, polling: false, loaded: false, chatLoadSeq: 0,
   assistantNode: null, assistantText: '', assistantSegment: null, activities: new Map(), workDrawer: null, workList: null, commandStates: new Map(),
-  mcpApprovals: new Map(), assistantMessageIds: new Set(), visualizations: new Set(), webSearches: new Set(), busy: false, authenticated: false,
+  mcpApprovals: new Map(), assistantMessageIds: new Set(), visualizations: new Set(), webSearches: new Set(), busy: false, stoppingChatId: null, authenticated: false,
   mentionServers: [], mentionServersAt: 0, mentionServersPromise: null,
   mentionChoices: [], mentionChoiceIndex: 0, mentionToken: null,
-  settings: null,
-  loginJobId: null, loginAfter: 0, loginOutput: '', loginPollTimer: null, loginPolling: false, loginStarting: false
+  settings: null, screen: 'home', autoOpenLastChat: LS.get('vpsacc_copilot_auto_open_last', '0') === '1',
+  hideTabMenu: LS.get('vpsacc_copilot_hide_tab_menu', '0') === '1', homePolling: false, homeRefreshAt: 0,
+  loginJobId: null, loginAfter: 0, loginOutput: '', loginPollTimer: null, loginPolling: false, loginStarting: false,
+  pendingFiles: [], uploadingFiles: false, fileObjectUrls: new Map()
 };
 let copilotDiagramSeq = 0;
+
+const COPILOT_FILE_ICONS = {
+  images: 'image', videos: 'movie', text: 'code', documents: 'description', archives: 'folder_zip'
+};
+function copilotFileUrl(id) {
+  return '/api/copilot/files/' + encodeURIComponent(id) + '/content';
+}
+function revokeCopilotFileUrls() {
+  for (const url of CP.fileObjectUrls.values()) URL.revokeObjectURL(url);
+  CP.fileObjectUrls.clear();
+}
+async function cacheCopilotImage(file, blob) {
+  if (!window.CopilotFileCache || file.category !== 'images') return;
+  try {
+    await window.CopilotFileCache.put({
+      id: file.id, name: file.originalName, type: file.mimeType, blob
+    });
+  } catch (error) {
+    console.warn('[copilot] gagal menyimpan cache gambar lokal', error);
+    toast('gambar tersimpan di server, tetapi cache browser gagal disimpan', 'err');
+  }
+}
+async function copilotFileBlob(file) {
+  if (file.available) {
+    const response = await fetch(copilotFileUrl(file.id), {
+      headers: { Authorization: 'Bearer ' + S.token }
+    });
+    if (response.ok) {
+      const blob = await response.blob();
+      if (file.category === 'images') await cacheCopilotImage(file, blob);
+      return blob;
+    }
+    if (response.status !== 410 && response.status !== 404) {
+      let data = null;
+      try { data = await response.json(); } catch (error) {}
+      throw new Error(data && data.error || 'file gagal dimuat');
+    }
+  }
+  if (file.category === 'images' && window.CopilotFileCache) {
+    const cached = await window.CopilotFileCache.get(file.id);
+    if (cached && cached.blob instanceof Blob) return cached.blob;
+  }
+  throw new Error('file sudah tidak tersedia');
+}
+function copilotFileObjectUrl(file, blob) {
+  let url = CP.fileObjectUrls.get(file.id);
+  if (!url) {
+    url = URL.createObjectURL(blob);
+    CP.fileObjectUrls.set(file.id, url);
+  }
+  return url;
+}
+function openCopilotMedia(file) {
+  const overlay = h('div', 'ov copilot-media-viewer');
+  const backdrop = h('div', 'back');
+  const panel = h('div', 'copilot-media-viewer-panel');
+  const close = h('button', 'copilot-media-viewer-close');
+  close.type = 'button';
+  close.title = 'Tutup';
+  close.setAttribute('aria-label', 'Tutup pemutar media');
+  close.append(ic('close'));
+  const content = h('div', 'copilot-media-viewer-content');
+  const caption = h('div', 'copilot-media-viewer-caption', file.originalName || 'file media');
+  panel.append(close, content, caption);
+  overlay.append(backdrop, panel);
+  backdrop.onclick = () => closeOv();
+  close.onclick = () => closeOv();
+  openOv(overlay);
+
+  if (file.category === 'videos') {
+    const player = h('video', 'copilot-media-viewer-video');
+    player.controls = true;
+    player.preload = 'metadata';
+    player.playsInline = true;
+    content.append(player);
+    api('POST', '/copilot/files/' + encodeURIComponent(file.id) + '/stream-ticket', {})
+      .then(result => { if (player.isConnected) player.src = result.url; })
+      .catch(error => {
+        if (player.isConnected) content.replaceChildren(h('div', 'copilot-media-viewer-error',
+          error.message || 'video sudah tidak tersedia'));
+      });
+    return;
+  }
+
+  const image = h('img', 'copilot-media-viewer-image');
+  image.alt = file.originalName || 'gambar yang dikirim';
+  content.append(image);
+  copilotFileBlob(file)
+    .then(blob => { if (image.isConnected) image.src = copilotFileObjectUrl(file, blob); })
+    .catch(error => {
+      if (image.isConnected) content.replaceChildren(h('div', 'copilot-media-viewer-error',
+        error.message || 'gambar sudah tidak tersedia'));
+    });
+}
+function renderCopilotMessageFiles(row, files) {
+  const visibleFiles = Array.isArray(files)
+    ? files.filter(file => file && typeof file.id === 'string')
+    : [];
+  if (!visibleFiles.length) return;
+  const mediaCount = visibleFiles.filter(file =>
+    file.category === 'images' || file.category === 'videos'
+  ).length;
+  const soloMedia = visibleFiles.length === 1 && mediaCount === 1;
+  const container = h('div', 'copilot-message-attachments' +
+    (soloMedia ? ' single-media' : '') + (mediaCount > 1 ? ' media-grid' : ''));
+  row.append(container);
+  visibleFiles.forEach(file => {
+    if (file.category === 'images' || file.category === 'videos') {
+      if (file.category === 'videos' && !file.available) {
+        const item = h('div', 'copilot-message-attachment copilot-message-media-missing');
+        item.dataset.fileId = file.id;
+        const name = h('span', 'copilot-message-attachment-name', file.originalName || 'file');
+        item.append(ic(COPILOT_FILE_ICONS.videos), name, h('span', null, 'video sudah tidak tersedia'));
+        container.append(item);
+        return;
+      }
+      const tile = h('button', 'copilot-message-media' + (soloMedia ? ' solo' : ''));
+      tile.type = 'button';
+      tile.title = 'Buka ' + (file.originalName || 'media');
+      tile.setAttribute('aria-label', 'Buka ' + (file.category === 'videos' ? 'video ' : 'gambar ') +
+        (file.originalName || 'lampiran'));
+      if (file.category === 'videos') {
+        const preview = h('video', 'copilot-message-media-preview video');
+        preview.preload = 'metadata';
+        preview.muted = true;
+        preview.playsInline = true;
+        preview.setAttribute('aria-hidden', 'true');
+        preview.title = file.originalName || '';
+        preview.dataset.fileId = file.id;
+        tile.append(preview, h('span', 'ms copilot-message-media-play', 'play_arrow'));
+        api('POST', '/copilot/files/' + encodeURIComponent(file.id) + '/stream-ticket', {})
+          .then(result => { if (preview.isConnected) preview.src = result.url; })
+          .catch(() => {
+            if (!tile.isConnected) return;
+            tile.disabled = true;
+            tile.classList.add('missing');
+            preview.remove();
+            $('.copilot-message-media-play', tile)?.remove();
+            tile.append(h('span', 'copilot-message-media-unavailable', 'video sudah tidak tersedia'));
+          });
+      } else {
+        const preview = h('img', 'copilot-message-media-preview image');
+        preview.alt = '';
+        preview.loading = 'lazy';
+        preview.dataset.fileId = file.id;
+        tile.append(preview);
+        copilotFileBlob(file).then(blob => {
+          if (preview.isConnected) preview.src = copilotFileObjectUrl(file, blob);
+        }).catch(() => {
+          if (!tile.isConnected) return;
+          tile.disabled = true;
+          tile.classList.add('missing');
+          preview.remove();
+          tile.append(h('span', 'copilot-message-media-unavailable',
+            'file tidak tersedia di perangkat ini'));
+        });
+      }
+      tile.append(h('span', 'copilot-message-media-caption', file.originalName || 'file media'));
+      tile.onclick = () => openCopilotMedia(file);
+      container.append(tile);
+      return;
+    }
+    const item = h('div', 'copilot-message-attachment');
+    item.dataset.fileId = file.id;
+    const name = h('span', 'copilot-message-attachment-name', file.originalName || 'file');
+    item.append(ic(COPILOT_FILE_ICONS[file.category] || 'attach_file'), name);
+    const download = h('button', 'copilot-file-download', 'unduh');
+    download.type = 'button';
+    download.onclick = async () => {
+      download.disabled = true;
+      try {
+        const blob = await copilotFileBlob(file);
+        const url = URL.createObjectURL(blob);
+        const link = h('a');
+        link.href = url;
+        link.download = file.originalName || 'file';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (error) {
+        toast(error.message || 'file gagal diunduh', 'err');
+      } finally { download.disabled = false; }
+    };
+    if (!file.available) {
+      item.classList.add('copilot-message-attachment-missing');
+      item.append(h('span', null, 'file sudah tidak tersedia'));
+    } else item.append(download);
+    container.append(item);
+  });
+}
+function renderCopilotPendingFiles() {
+  const container = $('#copilotPendingFiles');
+  if (!container) return;
+  container.replaceChildren();
+  CP.pendingFiles.forEach(file => {
+    const item = h('div', 'copilot-pending-file');
+    item.append(ic(COPILOT_FILE_ICONS[file.category] || 'attach_file'));
+    item.append(h('span', 'copilot-pending-file-name', file.originalName));
+    const remove = h('button', 'copilot-pending-file-remove');
+    remove.type = 'button';
+    remove.title = 'hapus lampiran dari pesan';
+    remove.setAttribute('aria-label', 'hapus ' + file.originalName + ' dari pesan');
+    remove.append(ic('close'));
+    remove.onclick = () => {
+      CP.pendingFiles = CP.pendingFiles.filter(pending => pending.id !== file.id);
+      renderCopilotPendingFiles();
+      updateCopilotControls();
+    };
+    item.append(remove);
+    container.append(item);
+  });
+  container.classList.toggle('hidden', CP.pendingFiles.length === 0);
+  container.classList.toggle('uploading', CP.uploadingFiles);
+}
+async function uploadCopilotFiles(event) {
+  const input = event.currentTarget;
+  const selected = [...input.files];
+  input.value = '';
+  if (!selected.length || !CP.active || CP.uploadingFiles || CP.busy) return;
+  const chatId = CP.active;
+  CP.uploadingFiles = true;
+  renderCopilotPendingFiles();
+  updateCopilotControls();
+  let uploadedCount = 0;
+  const errors = [];
+  for (const selectedFile of selected) {
+    const body = new FormData();
+    body.append('file', selectedFile, selectedFile.name);
+    try {
+      const result = await api('POST', '/copilot/chats/' + encodeURIComponent(chatId) + '/files', body);
+      const file = result.file;
+      if (file.category === 'images') await cacheCopilotImage(file, selectedFile);
+      if (CP.active === chatId) {
+        CP.pendingFiles.push(file);
+        renderCopilotPendingFiles();
+      }
+      uploadedCount++;
+    } catch (error) {
+      errors.push(selectedFile.name + ': ' + (error.message || 'upload gagal'));
+    }
+  }
+  CP.uploadingFiles = false;
+  renderCopilotPendingFiles();
+  updateCopilotControls();
+  if (uploadedCount && CP.active === chatId) await loadCopilotChat(chatId, { quiet: true });
+  if (errors.length) toast(errors.join('\n'), 'err');
+  else if (uploadedCount) toast(uploadedCount + ' file tersimpan');
+}
+
+function showCopilotScreen(screen) {
+  CP.screen = screen;
+  $('#copilotHome').classList.toggle('hidden', screen !== 'home');
+  $('#copilotSettingsScreen').classList.toggle('hidden', screen !== 'settings');
+  $('#copilotChatScreen').classList.toggle('hidden', screen !== 'chat');
+  $('#copilotTabMenuButton').classList.toggle('hidden', screen !== 'home' || !CP.hideTabMenu);
+  closeCopilotTabDrawer();
+}
+function closeCopilotTabDrawer() {
+  const drawer = $('#copilotTabDrawer');
+  const backdrop = $('#copilotTabBackdrop');
+  const button = $('#copilotTabMenuButton');
+  if (!drawer || !backdrop || !button) return;
+  drawer.classList.add('hidden');
+  backdrop.classList.add('hidden');
+  drawer.setAttribute('aria-hidden', 'true');
+  button.setAttribute('aria-expanded', 'false');
+}
+function toggleCopilotTabDrawer() {
+  if (CP.screen !== 'home' || !CP.hideTabMenu) return;
+  const drawer = $('#copilotTabDrawer');
+  const backdrop = $('#copilotTabBackdrop');
+  const button = $('#copilotTabMenuButton');
+  const open = drawer.classList.contains('hidden');
+  drawer.classList.toggle('hidden', !open);
+  backdrop.classList.toggle('hidden', !open);
+  drawer.setAttribute('aria-hidden', String(!open));
+  button.setAttribute('aria-expanded', String(open));
+}
+function navigateFromCopilotHome(view) {
+  closeCopilotTabDrawer();
+  if (view === 'files') {
+    setView('files');
+    if (S.path !== S.home) go(S.home);
+  } else setView(view);
+}
+async function refreshCopilotHome() {
+  if (CP.homePolling || Date.now() - CP.homeRefreshAt < 2500 || S.view !== 'copilot' || CP.screen !== 'home') return;
+  CP.homePolling = true;
+  CP.homeRefreshAt = Date.now();
+  try {
+    const data = await api('GET', '/copilot/chats');
+    if (S.view !== 'copilot' || CP.screen !== 'home') return;
+    CP.chats = data.chats || [];
+    if (CP.active && !CP.chats.some(chat => chat.id === CP.active)) setActiveCopilotChat(null);
+    renderCopilotChats();
+  } catch (error) {
+    console.warn('[copilot] gagal memperbarui daftar chat', error);
+  } finally {
+    CP.homePolling = false;
+  }
+}
 
 function getCopilotMentionToken() {
   const input = $('#copilotInput');
@@ -228,7 +537,13 @@ function handleCopilotMentionKeydown(event) {
 }
 
 function setActiveCopilotChat(id) {
-  CP.active = id || null;
+  const next = id || null;
+  if (CP.active !== next) {
+    CP.pendingFiles = [];
+    renderCopilotPendingFiles();
+    revokeCopilotFileUrls();
+  }
+  CP.active = next;
   if (CP.active) LS.set('vpsacc_copilot_active', CP.active);
   else LS.del('vpsacc_copilot_active');
 }
@@ -310,9 +625,24 @@ function enhanceCopilotCodeBlocks(body, options = {}) {
       pre.replaceWith(copilotDiagramNode(source));
       return;
     }
+    const languageClass = [...code.classList].find(name => name.startsWith('language-'));
+    const language = languageClass && languageClass.slice('language-'.length).toLowerCase();
+    let highlightedLanguage = '';
+    if (language && window.hljs && window.hljs.getLanguage(language)) {
+      try {
+        const highlighted = window.hljs.highlight(source, { language, ignoreIllegals: true });
+        code.innerHTML = highlighted.value;
+        code.classList.add('hljs');
+        highlightedLanguage = window.hljs.getLanguage(language).name || language;
+      }
+      catch (error) { console.warn('[copilot] syntax highlighting gagal', error); }
+    }
     const lineCount = source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
     const wrapper = h('div', 'copilot-code-block');
     const toolbar = h('div', 'copilot-code-toolbar');
+    if (highlightedLanguage) {
+      toolbar.append(h('span', 'copilot-code-language', highlightedLanguage));
+    }
     const copy = h('button', 'copilot-code-button');
     copy.type = 'button';
     copy.title = 'Salin kode';
@@ -421,7 +751,7 @@ function appendCopilotMarkdown(body, text) {
   renderCopilotAssistantResponse(segment, text, true);
   body.append(segment);
 }
-function renderCopilotUserMessage(body, text) {
+function appendCopilotUserText(body, text) {
   const pattern = /@visualize\b|@search\b|@memory\b|@mcp\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}/gi;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
@@ -430,6 +760,25 @@ function renderCopilotUserMessage(body, text) {
     offset = match.index + match[0].length;
   }
   body.append(document.createTextNode(text.slice(offset)));
+}
+function renderCopilotUserMessage(body, text) {
+  const fences = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
+  let offset = 0;
+  for (const match of text.matchAll(fences)) {
+    appendCopilotUserText(body, text.slice(offset, match.index));
+    const pre = h('pre');
+    const code = h('code');
+    const language = match[1].trim().split(/\s+/, 1)[0].toLowerCase();
+    if (language && /^[a-zA-Z0-9_+#.-]{1,32}$/.test(language)) {
+      code.classList.add('language-' + language);
+    }
+    code.textContent = match[2];
+    pre.append(code);
+    body.append(pre);
+    offset = match.index + match[0].length;
+  }
+  appendCopilotUserText(body, text.slice(offset));
+  enhanceCopilotCodeBlocks(body, { renderDiagrams: false });
 }
 function appendCopilotWebSources(body, sources, id) {
   body.replaceChildren();
@@ -915,20 +1264,138 @@ function ensureCopilotAssistantSegment() {
   }
   return CP.assistantSegment;
 }
-function copilotMessage(role, text) {
+function copilotDateKey(timestamp) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return '';
+  return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+}
+function copilotDateLabel(timestamp) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return '';
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (copilotDateKey(timestamp) === copilotDateKey(today.getTime())) return 'Hari ini';
+  if (copilotDateKey(timestamp) === copilotDateKey(yesterday.getTime())) return 'Kemarin';
+  return date.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+function ensureCopilotDateSeparator(timestamp) {
+  const box = $('#copilotMessages');
+  if (!box || !timestamp) return;
+  const label = copilotDateLabel(timestamp);
+  const key = copilotDateKey(timestamp);
+  if (!label || !key) return;
+  const lastKey = box.dataset.lastCopilotDate;
+  if (lastKey === key) return;
+  box.dataset.lastCopilotDate = key;
+  box.append(h('div', 'copilot-date-separator', label));
+}
+function copilotTimeLabel(timestamp) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return '';
+  return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false }).replace(/\./g, '.');
+}
+async function copyCopilotText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+  } else {
+    const textarea = h('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.append(textarea);
+    textarea.select();
+    if (!document.execCommand('copy')) throw new Error('Teks gagal disalin');
+    textarea.remove();
+  }
+  toast('Teks disalin');
+}
+async function shareCopilotText(text) {
+  try {
+    if (navigator.share) await navigator.share({ text });
+    else await copyCopilotText(text);
+  } catch (error) {
+    if (error && error.name !== 'AbortError') toast(error.message || 'Pesan gagal dibagikan', 'err');
+  }
+}
+function openCopilotMessageActions(row, rawText) {
+  const text = typeof rawText === 'string' ? rawText : '';
+  if (!text) return;
+  sheet(null, [
+    { label: 'Salin teks', icon: 'content_copy', fn: () => copyCopilotText(text).catch(error => toast(error.message || 'Teks gagal disalin', 'err')) },
+    { label: 'Bagikan', icon: 'share', fn: () => shareCopilotText(text) }
+  ], { cancel: 'Batal' });
+}
+function attachCopilotMessageActions(row, rawText) {
+  let timer = null;
+  let moved = false;
+  let startX = 0;
+  let startY = 0;
+  let pointerId = null;
+  const cancel = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    pointerId = null;
+  };
+  row.addEventListener('pointerdown', event => {
+    if (event.target.closest('button, a, input, textarea, details, .copilot-visualization')) return;
+    moved = false;
+    startX = event.clientX;
+    startY = event.clientY;
+    pointerId = event.pointerId;
+    if (event.pointerType === 'touch') event.preventDefault();
+    try { row.setPointerCapture(event.pointerId); } catch (error) {}
+    timer = setTimeout(() => {
+      timer = null;
+      if (!moved) {
+        if (navigator.vibrate) navigator.vibrate(20);
+        openCopilotMessageActions(row, row.dataset.rawText || rawText);
+      }
+    }, 650);
+  });
+  row.addEventListener('pointermove', event => {
+    if (pointerId !== null && event.pointerId !== pointerId) return;
+    if (Math.abs(event.clientX - startX) > 10 || Math.abs(event.clientY - startY) > 10) {
+      moved = true;
+      cancel();
+    }
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => row.addEventListener(type, cancel));
+  row.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    openCopilotMessageActions(row, row.dataset.rawText || rawText);
+  });
+}
+function copilotMessage(role, text, timestamp, files) {
+  const at = timestamp || Date.now();
+  ensureCopilotDateSeparator(at);
   const row = h('div', 'copilot-message ' + role);
+  row.dataset.rawText = typeof text === 'string' ? text : '';
   row.append(h('div', 'copilot-role', role === 'user' ? 'Kamu' : 'Copilot'));
   const body = h('div', 'copilot-message-body' + (role === 'assistant' ? '' : ' plain'));
   row.append(body);
+  if (role === 'user') renderCopilotMessageFiles(row, files);
+  const time = h('time', 'copilot-message-time', copilotTimeLabel(at));
+  time.dateTime = new Date(at).toISOString();
+  row.append(time);
+  attachCopilotMessageActions(row, typeof text === 'string' ? text : '');
   $('#copilotMessages').append(row);
   if (role === 'assistant') renderCopilotAssistantResponse(body, text || '', true);
   else renderCopilotUserMessage(body, text || '');
   copilotScroll();
   return body;
 }
+function markCopilotMessageInterrupted(row) {
+  if (!row || row.querySelector('.copilot-interrupted-label')) return;
+  row.classList.add('interrupted');
+  const label = h('div', 'copilot-interrupted-label', 'jawaban dihentikan oleh kamu');
+  const time = $('.copilot-message-time', row);
+  if (time) row.insertBefore(label, time);
+  else row.append(label);
+}
 function copilotTyping() {
   if (CP.assistantNode) return;
-  const body = copilotMessage('assistant', '');
+  const body = copilotMessage('assistant', '', Date.now());
   body.classList.add('copilot-typing');
   const dots = h('span', 'copilot-typing-dots');
   dots.setAttribute('role', 'status');
@@ -1125,6 +1592,7 @@ function appendCopilotCommandOutput(node, text) {
 function renderCopilotHistory(chat) {
   const box = $('#copilotMessages');
   box.replaceChildren();
+  box.dataset.lastCopilotDate = '';
   CP.activities.clear();
   CP.workDrawer = null;
   CP.workList = null;
@@ -1152,14 +1620,24 @@ function renderCopilotHistory(chat) {
         if (item.message.messageId) CP.assistantMessageIds.add(item.message.messageId);
         let body = assistantTurns.get(item.message.turnId);
         if (!body) {
-          body = copilotMessage('assistant', '');
+          body = copilotMessage('assistant', '', item.message.at);
           assistantTurns.set(item.message.turnId, body);
         }
+        body.closest('.copilot-message').dataset.turnId = item.message.turnId;
         appendCopilotMarkdown(body, item.message.content || '');
       } else {
-        copilotMessage(item.message.role, item.message.content);
+        const body = copilotMessage(item.message.role, item.message.content, item.message.at, item.message.files);
+        if (item.message.role === 'assistant' && item.message.turnId) {
+          body.closest('.copilot-message').dataset.turnId = item.message.turnId;
+        }
       }
       if (item.message.role === 'assistant') {
+        if (item.message.interrupted) {
+          const row = item.message.turnId
+            ? assistantTurns.get(item.message.turnId)?.closest('.copilot-message')
+            : [...box.querySelectorAll('.copilot-message.assistant')].at(-1);
+          markCopilotMessageInterrupted(row);
+        }
         if (item.message.messageId) CP.assistantMessageIds.add(item.message.messageId);
         CP.workDrawer = null;
         CP.workList = null;
@@ -1180,7 +1658,7 @@ function renderCopilotHistory(chat) {
       if (a.id) CP.visualizations.add(a.id);
       let body = a.turnId && assistantTurns.get(a.turnId);
       if (!body) {
-        body = copilotMessage('assistant', '');
+        body = copilotMessage('assistant', '', a.startedAt || a.endedAt || Date.now());
         if (a.turnId) assistantTurns.set(a.turnId, body);
       }
       body.append(copilotVisualizationNode(a.spec, a.id));
@@ -1229,21 +1707,68 @@ function renderCopilotChats() {
 function updateCopilotControls() {
   const chat = CP.chats.find(x => x.id === CP.active);
   $('#copilotTitle').textContent = chat ? chat.title || 'Chat baru' : 'Pilih atau buat chat';
-  $('#copilotDelete').disabled = !chat || CP.busy || chat.running;
-  $('#copilotInput').disabled = !chat || !CP.authenticated || CP.busy || !!(chat && chat.running);
-  $('#copilotSend').disabled = $('#copilotInput').disabled;
-  $('#copilotPlus').disabled = !CP.authenticated || CP.loading || CP.busy || !!(chat && chat.running);
-  $('#copilotNew').disabled = !CP.authenticated || CP.busy || !!CP.loading;
+  const chatOpen = CP.screen === 'chat' && !!chat;
+  const isRunning = !!chat?.running;
+  const isStopping = !!chat?.stopping || CP.stoppingChatId === CP.active;
+  const send = $('#copilotSend');
+  $('#copilotDelete').disabled = !chatOpen || CP.busy || CP.uploadingFiles || !!chat?.running;
+  $('#copilotInput').disabled = !chatOpen || !CP.authenticated || CP.busy || !!chat?.running;
+  send.classList.toggle('stopping', isRunning);
+  send.title = isRunning ? (isStopping ? 'Menghentikan respons…' : 'Hentikan respons') : 'Kirim';
+  send.setAttribute('aria-label', send.title);
+  $('.ms', send).textContent = isRunning ? 'stop_circle' : 'send';
+  send.disabled = isRunning
+    ? !chatOpen || !CP.authenticated || isStopping
+    : $('#copilotInput').disabled || CP.uploadingFiles;
+  $('#copilotPlus').disabled = !chatOpen || !CP.authenticated || CP.loading || CP.busy ||
+    CP.uploadingFiles || !!chat?.running;
+  $('#copilotNew').disabled = !CP.authenticated || CP.busy || CP.uploadingFiles || !!CP.loading;
   $('#copilotLogin').disabled = !!CP.loading || CP.loginStarting || !!CP.loginJobId;
   $('#copilotLogin').classList.toggle('hidden', CP.authenticated);
   $('#copilotScope').textContent = CP.scope ? 'Scope ' + CP.scope : '';
   $('#copilotScope').classList.toggle('full', CP.scope === '/');
 }
 async function openCopilotSettings() {
+  showCopilotScreen('settings');
+  const content = $('#copilotSettingsContent');
+  content.replaceChildren(h('div', 'copilot-settings-loading', 'Memuat pengaturan…'));
   try {
     const result = await api('GET', '/copilot/settings');
     const settings = result.settings;
     const form = h('div', 'copilot-settings-form');
+    const navigationSection = h('section', 'copilot-settings-section');
+    navigationSection.append(h('h2', 'copilot-settings-section-title', 'Tampilan dan navigasi'));
+    const toggleField = (title, description, checked) => {
+      const field = h('label', 'copilot-setting-toggle');
+      const copy = h('span', 'copilot-setting-toggle-copy');
+      copy.append(h('strong', null, title), h('small', null, description));
+      const input = h('input', 'copilot-setting-toggle-input');
+      input.type = 'checkbox';
+      input.checked = checked;
+      field.append(copy, input);
+      return { field, input };
+    };
+    const autoOpen = toggleField(
+      'Otomatis masuk obrolan terakhir',
+      'Saat tab Copilot dibuka, langsung lanjutkan chat terakhir.',
+      CP.autoOpenLastChat
+    );
+    const hideTabMenu = toggleField(
+      'Sembunyikan tab menu di Copilot',
+      'Sembunyikan navigasi utama selama di Copilot. Untuk pindah tab, kembali ke beranda dan buka menu hamburger.',
+      CP.hideTabMenu
+    );
+    navigationSection.append(autoOpen.field, hideTabMenu.field);
+    const privacySection = h('section', 'copilot-settings-section');
+    privacySection.append(h('h2', 'copilot-settings-section-title', 'Privasi · Beta'));
+    const timeContext = toggleField(
+      'Time Context',
+      'Kirim tanggal, jam, menit, dan jeda percakapan ke AI. Hanya berlaku untuk chat baru. Tidak mencakup lokasi atau nama kota.',
+      !!settings.timeContext
+    );
+    privacySection.append(timeContext.field);
+    const behaviorSection = h('section', 'copilot-settings-section');
+    behaviorSection.append(h('h2', 'copilot-settings-section-title', 'Perilaku Copilot'));
     const hint = h('div', 'copilot-settings-hint',
       'Mode auto hanya melewati konfirmasi untuk tools MCP yang runtime tandai read-only dan sudah diizinkan. Command shell dan operasi mutating/unknown tetap meminta izin.');
     const selectField = (label, current, options) => {
@@ -1283,8 +1808,9 @@ async function openCopilotSettings() {
     customLabel.append(instructions);
     const save = h('button', 'btn copilot-settings-save', 'Simpan pengaturan');
     save.type = 'button';
-    form.append(hint, language.field, verbosity.field, approvalMode.field, customLabel, save);
-    sheet('Pengaturan Copilot', [{ node: form }]);
+    behaviorSection.append(hint, language.field, verbosity.field, approvalMode.field, customLabel);
+    form.append(navigationSection, privacySection, behaviorSection, save);
+    content.replaceChildren(form);
     save.onclick = async () => {
       save.disabled = true;
       try {
@@ -1292,10 +1818,16 @@ async function openCopilotSettings() {
           language: language.select.value,
           verbosity: verbosity.select.value,
           instructions: instructions.value,
-          approvalMode: approvalMode.select.value
+          approvalMode: approvalMode.select.value,
+          timeContext: timeContext.input.checked
         });
         CP.settings = updated.settings;
-        closeOv();
+        CP.autoOpenLastChat = autoOpen.input.checked;
+        CP.hideTabMenu = hideTabMenu.input.checked;
+        LS.set('vpsacc_copilot_auto_open_last', CP.autoOpenLastChat ? '1' : '0');
+        LS.set('vpsacc_copilot_hide_tab_menu', CP.hideTabMenu ? '1' : '0');
+        chrome();
+        showCopilotScreen('settings');
         toast('Pengaturan Copilot disimpan');
       } catch (e) {
         toast(e.message || 'Pengaturan Copilot gagal disimpan', 'err');
@@ -1304,6 +1836,8 @@ async function openCopilotSettings() {
       }
     };
   } catch (e) {
+    content.replaceChildren(h('div', 'copilot-settings-error',
+      e.message || 'Pengaturan Copilot gagal dibuka. Coba muat ulang halaman.'));
     toast(e.message || 'Pengaturan Copilot gagal dibuka', 'err');
   }
 }
@@ -1312,7 +1846,13 @@ async function loadCopilotChat(id, options = {}) {
   try {
     const chat = await api('GET', '/copilot/chats/' + encodeURIComponent(id));
     if (loadSeq !== CP.chatLoadSeq) return;
+    const listedChat = CP.chats.find(item => item.id === chat.id);
+    if (listedChat) {
+      listedChat.running = !!chat.running;
+      listedChat.stopping = !!chat.stopping;
+    }
     setActiveCopilotChat(chat.id);
+    showCopilotScreen('chat');
     CP.after = chat.running ? Math.max(0, chat.turnStartSeq - 1) : chat.eventSeq;
     CP.replayUntil = chat.running ? chat.eventSeq : 0;
     CP.replayAssistantThroughSeq = chat.running ? (chat.replayAssistantThroughSeq || 0) : 0;
@@ -1320,7 +1860,6 @@ async function loadCopilotChat(id, options = {}) {
     renderCopilotChats();
     updateCopilotControls();
     if (chat.running) await copilotPoll();
-    if (window.innerWidth <= 680) $('#copilotSidebar').classList.add('closed');
   } catch (e) {
     if (loadSeq === CP.chatLoadSeq && !options.quiet) {
       toast(e.message || 'Chat Copilot gagal dibuka', 'err');
@@ -1359,8 +1898,8 @@ async function loadCopilot() {
     if (!CP.active && CP.chats.length) setActiveCopilotChat(CP.chats[0].id);
     renderCopilotChats();
     updateCopilotControls();
-    if (CP.active) await loadCopilotChat(CP.active);
-    else renderCopilotHistory({ messages: [], activities: [] });
+    if (CP.autoOpenLastChat && CP.active) await loadCopilotChat(CP.active);
+    else showCopilotScreen('home');
   } catch (e) {
     $('#copilotAuthText').textContent = e.message || 'Tidak dapat memeriksa login Copilot.';
     $('#copilotAuth').classList.add('warning');
@@ -1452,7 +1991,7 @@ async function pollCopilotLogin() {
   }
 }
 async function copilotPoll() {
-  if (CP.polling || S.view !== 'copilot' || !CP.active) return;
+  if (CP.polling || S.view !== 'copilot' || CP.screen !== 'chat' || !CP.active) return;
   CP.polling = true;
   const id = CP.active;
   try {
@@ -1461,7 +2000,10 @@ async function copilotPoll() {
     (result.events || []).forEach(event => handleCopilotEvent(event));
     CP.after = result.next;
     const chat = CP.chats.find(c => c.id === id);
-    if (chat) chat.running = !!result.running;
+    if (chat) {
+      chat.running = !!result.running;
+      chat.stopping = !!result.stopping;
+    }
     updateCopilotControls();
     if (!result.running && (result.events || []).some(e => e.type === 'turn_end')) {
       const data = await api('GET', '/copilot/chats');
@@ -1481,28 +2023,36 @@ function handleCopilotEvent(event) {
   if (event.seq <= CP.replayAssistantThroughSeq &&
       ['turn_start', 'assistant_delta', 'assistant_final'].includes(event.type)) return;
   if (event.type === 'turn_start') {
+    ensureCopilotDateSeparator(event.at || Date.now());
     CP.workDrawer = null;
     CP.workList = null;
     CP.commandStates.clear();
     CP.assistantText = '';
     CP.assistantSegment = null;
     copilotTyping();
+    if (data.turnId) CP.assistantNode.closest('.copilot-message').dataset.turnId = data.turnId;
   } else if (event.type === 'assistant_delta') {
     if (data.messageId && CP.assistantMessageIds.has(data.messageId)) return;
-    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '');
+    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '', event.at || Date.now());
+    if (data.turnId) CP.assistantNode.closest('.copilot-message').dataset.turnId = data.turnId;
     const segment = ensureCopilotAssistantSegment();
     CP.assistantText += data.text || '';
     renderCopilotAssistantResponse(segment, CP.assistantText);
+    const row = CP.assistantNode.closest('.copilot-message');
+    if (row) row.dataset.rawText = CP.assistantText;
     copilotScroll();
   } else if (event.type === 'assistant_final') {
     if (data.messageId && CP.assistantMessageIds.has(data.messageId)) return;
-    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '');
+    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '', event.at || Date.now());
+    if (data.turnId) CP.assistantNode.closest('.copilot-message').dataset.turnId = data.turnId;
     if (typeof data.content === 'string' && data.content) {
       CP.assistantText = data.content;
     }
     if (CP.assistantText) {
       const segment = ensureCopilotAssistantSegment();
       renderCopilotAssistantResponse(segment, CP.assistantText, !data.continued);
+      const row = CP.assistantNode.closest('.copilot-message');
+      if (row) row.dataset.rawText = CP.assistantText;
     }
     if (data.continued) {
       CP.assistantText = '';
@@ -1513,10 +2063,32 @@ function handleCopilotEvent(event) {
       CP.assistantText = '';
     }
     if (data.messageId) CP.assistantMessageIds.add(data.messageId);
+  } else if (event.type === 'assistant_interrupted') {
+    if (CP.assistantNode && CP.assistantNode.classList.contains('copilot-typing')) clearCopilotTyping();
+    let row = CP.assistantNode && CP.assistantNode.closest('.copilot-message');
+    if (!row && data.turnId) {
+      row = [...$('#copilotMessages').querySelectorAll('.copilot-message.assistant')]
+        .reverse().find(item => item.dataset.turnId === data.turnId);
+    }
+    if (!row) {
+      const body = copilotMessage('assistant', '', data.at || Date.now());
+      row = body.closest('.copilot-message');
+    }
+    if (data.turnId) row.dataset.turnId = data.turnId;
+    if (typeof data.content === 'string' && data.content && row.dataset.rawText !== data.content) {
+      const body = $('.copilot-message-body', row);
+      renderCopilotAssistantResponse(body, data.content);
+      row.dataset.rawText = data.content;
+    }
+    markCopilotMessageInterrupted(row);
+    CP.assistantNode = null;
+    CP.assistantText = '';
+    CP.assistantSegment = null;
+    copilotScroll();
   } else if (event.type === 'visualization') {
     if (data.id && CP.visualizations.has(data.id)) return;
     if (data.id) CP.visualizations.add(data.id);
-    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '');
+    if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '', event.at || Date.now());
     if (CP.assistantNode.classList.contains('copilot-typing')) {
       CP.assistantNode.classList.remove('copilot-typing');
       CP.assistantNode.replaceChildren();
@@ -1747,22 +2319,32 @@ async function newCopilotChat() {
   try {
     const chat = await api('POST', '/copilot/chats', {});
     setActiveCopilotChat(chat.id);
-    await loadCopilot();
-    if (window.innerWidth <= 680) $('#copilotSidebar').classList.add('closed');
+    CP.chats.unshift({ id: chat.id, title: chat.title || 'Chat baru', updatedAt: Date.now(), running: false });
+    renderCopilotChats();
+    await loadCopilotChat(chat.id);
   } catch (e) {
     toast(e.message || 'Chat baru gagal dibuat', 'err');
   }
 }
 async function submitCopilotMessage(message, options = {}) {
   const input = $('#copilotInput');
-  if (!message || !CP.active || CP.busy) return false;
+  const fileIds = Array.isArray(options.fileIds) ? options.fileIds : [];
+  if ((!message && !fileIds.length) || !CP.active || CP.busy || CP.uploadingFiles) return false;
   const chatId = CP.active;
   hideCopilotMentionSuggestions();
   CP.busy = true;
   updateCopilotControls();
   try {
-    await api('POST', '/copilot/chats/' + encodeURIComponent(chatId) + '/messages', { message });
+    await api('POST', '/copilot/chats/' + encodeURIComponent(chatId) + '/messages', {
+      message,
+      fileIds,
+      timezoneOffset: new Date().getTimezoneOffset()
+    });
     if (options.clearInput !== false && CP.active === chatId && input.value.trim() === message) input.value = '';
+    if (options.clearFiles && CP.active === chatId) {
+      CP.pendingFiles = [];
+      renderCopilotPendingFiles();
+    }
     const chat = CP.chats.find(c => c.id === chatId);
     if (chat) chat.running = true;
     updateCopilotControls();
@@ -1779,7 +2361,36 @@ async function submitCopilotMessage(message, options = {}) {
 }
 async function sendCopilotMessage(event) {
   event.preventDefault();
-  await submitCopilotMessage($('#copilotInput').value.trim());
+  const chat = CP.chats.find(item => item.id === CP.active);
+  if (chat?.running) {
+    await stopCopilotResponse();
+    return;
+  }
+  await submitCopilotMessage($('#copilotInput').value.trim(), {
+    fileIds: CP.pendingFiles.map(file => file.id),
+    clearFiles: true
+  });
+}
+async function stopCopilotResponse() {
+  const chatId = CP.active;
+  const chat = CP.chats.find(item => item.id === chatId);
+  if (!chatId || !chat?.running || CP.stoppingChatId === chatId) return;
+  CP.stoppingChatId = chatId;
+  updateCopilotControls();
+  try {
+    const result = await api('POST', '/copilot/chats/' + encodeURIComponent(chatId) + '/stop', {});
+    if (CP.active === chatId && !result.running) {
+      const data = await api('GET', '/copilot/chats');
+      CP.chats = data.chats || [];
+      renderCopilotChats();
+      await loadCopilotChat(chatId, { quiet: true });
+    }
+  } catch (error) {
+    toast(error.message || 'Respons Copilot gagal dihentikan', 'err');
+  } finally {
+    if (CP.stoppingChatId === chatId) CP.stoppingChatId = null;
+    updateCopilotControls();
+  }
 }
 async function deleteCopilotChat() {
   if (!CP.active || !(await confirmD('Hapus chat?', 'Riwayat chat dan aktivitasnya akan dihapus.', 'Hapus', true))) return;

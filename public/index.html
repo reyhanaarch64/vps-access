@@ -29,7 +29,7 @@
 <link rel="stylesheet" href="/css/terminal/terminal.css">
 <link rel="stylesheet" href="/css/processes/processes.css">
 <link rel="stylesheet" href="/css/files/search-filters.css">
-<link rel="stylesheet" href="/css/copilot/copilot.css?v=20261122-0129">
+<link rel="stylesheet" href="/css/copilot/copilot.css?v=20261122-1308">
 </head>
 <body data-host="{{HOSTNAME}}">
 <div id="bar" class="loadbar hidden"></div>
@@ -140,10 +140,15 @@
   </section>
 
   <section id="copilotView" class="workspace copilot-workspace hidden">
-    <aside class="copilot-sidebar" id="copilotSidebar">
-      <div class="copilot-sidehead">
-        <strong>Chat Copilot</strong>
-        <button id="copilotNew" class="term-action" type="button" title="Chat baru"><span class="ms">add</span></button>
+    <div id="copilotHome" class="copilot-home">
+      <div class="copilot-homehead">
+        <button id="copilotTabMenuButton" class="term-action hidden" type="button" title="Pindah tab" aria-label="Pindah tab" aria-expanded="false">
+          <span class="ms">menu</span>
+        </button>
+        <div class="copilot-home-actions">
+          <button id="copilotHomeSettings" class="term-action" type="button" title="Pengaturan Copilot" aria-label="Pengaturan Copilot"><span class="ms">settings</span></button>
+          <button id="copilotNew" class="term-action" type="button" title="Chat baru" aria-label="Chat baru"><span class="ms">add</span></button>
+        </div>
       </div>
       <div id="copilotAuth" class="copilot-auth">
         <div id="copilotAuthText">Memeriksa login Copilot…</div>
@@ -159,13 +164,20 @@
         </div>
       </div>
       <div id="copilotChatList" class="copilot-chat-list"></div>
-    </aside>
-    <div class="copilot-chat">
+    </div>
+    <div id="copilotSettingsScreen" class="copilot-settings-screen hidden">
+      <div class="copilot-screen-head">
+        <button id="copilotSettingsBack" class="term-action" type="button" title="Kembali ke beranda" aria-label="Kembali ke beranda"><span class="ms">arrow_back</span></button>
+        <strong>Pengaturan</strong>
+      </div>
+      <div id="copilotSettingsContent" class="copilot-settings-content"></div>
+    </div>
+    <div id="copilotChatScreen" class="copilot-chat hidden">
       <div class="copilot-chathead">
-        <button id="copilotShowList" class="term-action copilot-back" type="button" title="Daftar chat"><span class="ms">arrow_back</span></button>
+        <button id="copilotShowList" class="term-action copilot-back" type="button" title="Beranda Copilot"><span class="ms">arrow_back</span></button>
         <strong id="copilotTitle">Pilih atau buat chat</strong>
         <span id="copilotScope" class="copilot-scope"></span>
-        <button id="copilotSettings" class="term-action" type="button" title="Pengaturan Copilot"><span class="ms">settings</span></button>
+        <button id="copilotChatSettings" class="term-action" type="button" title="Pengaturan Copilot" aria-label="Pengaturan Copilot"><span class="ms">settings</span></button>
         <button id="copilotDelete" class="term-action" type="button" title="Hapus chat" disabled><span class="ms">delete</span></button>
       </div>
       <div id="copilotMessages" class="copilot-messages">
@@ -173,13 +185,17 @@
       </div>
       <div id="copilotApprovals" class="copilot-approvals"></div>
       <form id="copilotComposer" class="copilot-composer">
+        <div id="copilotPendingFiles" class="copilot-pending-files hidden" aria-live="polite"></div>
         <div class="copilot-add-wrap">
-          <button id="copilotPlus" class="copilot-add-button" type="button" aria-label="Tambah konektor" title="Tambah konektor">
+          <button id="copilotPlus" class="copilot-add-button" type="button" aria-label="Tambah" title="Tambah">
             <span class="ms">add</span>
           </button>
           <div id="copilotPlusMenu" class="copilot-add-menu hidden">
+            <button id="copilotFileUpload" type="button"><span class="ms">attach_file</span><span>kirim file</span></button>
             <button id="copilotMcpManage" type="button"><span class="ms">hub</span><span>MCP server</span></button>
           </div>
+          <input id="copilotFilePicker" class="hidden" type="file" multiple
+            accept=".png,.jpg,.jpeg,.gif,.webp,.mp4,.m4v,.mov,.webm,.ogv,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.htm,.css,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.go,.java,.kt,.kts,.rs,.c,.h,.cc,.cpp,.hpp,.cs,.php,.rb,.sh,.bash,.sql,.toml,.ini,.conf,.log,.diff,.patch,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.zip">
         </div>
         <div class="copilot-input-wrap">
           <textarea id="copilotInput" rows="2" placeholder="Ketik pesan untuk Copilot… ketik @ untuk penyebutan" autocomplete="off" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="copilotMentionList" aria-expanded="false"></textarea>
@@ -189,6 +205,17 @@
         <div class="copilot-policy">Mode inspeksi cepat: command inspeksi tertentu berjalan tanpa konfirmasi. Command lainnya perlu persetujuan.</div>
       </form>
     </div>
+    <div id="copilotTabBackdrop" class="copilot-tab-backdrop hidden"></div>
+    <aside id="copilotTabDrawer" class="copilot-tab-drawer hidden" aria-label="Navigasi tab Copilot" aria-hidden="true">
+      <div class="copilot-tab-drawer-head">
+        <strong>Pindah tab</strong>
+        <button id="copilotTabMenuClose" class="term-action" type="button" title="Tutup menu" aria-label="Tutup menu"><span class="ms">close</span></button>
+      </div>
+      <button class="copilot-tab-destination" type="button" data-copilot-view="files"><span class="ms">folder</span><span>Files</span></button>
+      <button class="copilot-tab-destination" type="button" data-copilot-view="terminal"><span class="ms">terminal</span><span>Terminal</span></button>
+      <button class="copilot-tab-destination" type="button" data-copilot-view="processes"><span class="ms">monitor_heart</span><span>Proses</span></button>
+      <button class="copilot-tab-destination" type="button" data-copilot-view="packages"><span class="ms">inventory_2</span><span>Package</span></button>
+    </aside>
   </section>
 
   <div id="pasteBar" class="paste hidden">
@@ -220,6 +247,7 @@
 
 <script defer src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/dayjs/1.11.13/dayjs.min.js"></script>
@@ -255,7 +283,7 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/diff/diff.min.js"></script>
 <!-- Ordered classic scripts share lexical bindings; keep this sequence aligned with the module categories. -->
 <script defer src="/js/core/runtime.js"></script>
-<script defer src="/js/files/list.js"></script>
+<script defer src="/js/files/list.js?v=20261122-0329"></script>
 <script defer src="/js/files/actions.js"></script>
 <script defer src="/js/editor/editor.js"></script>
 <script defer src="/js/files/search.js"></script>
@@ -265,9 +293,10 @@
 <script defer src="/js/packages/packages.js"></script>
 <script defer src="/js/copilot/mermaid-loader.js"></script>
 <script defer src="/js/copilot/html-renderer.js?v=20261122-0129"></script>
-<script defer src="/js/copilot/copilot.js?v=20261122-0159"></script>
+<script defer src="/js/copilot/file-cache.js"></script>
+<script defer src="/js/copilot/copilot.js?v=20261122-1308"></script>
 <script defer src="/js/processes/processes.js"></script>
-<script defer src="/js/core/events.js"></script>
+<script defer src="/js/core/events.js?v=20261122-1210"></script>
 <script defer src="/js/files/types.js"></script>
 <script defer src="/js/terminal/jobs.js"></script>
 <script defer src="/js/terminal/setup.js"></script>
