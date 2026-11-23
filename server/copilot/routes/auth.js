@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 function registerCopilotAuthRoutes(app, deps) {
   const { wrap, HttpError, scope, getClient, getLoginJob, startLogin, enablePlaintextTokenStorage,
     store, SETTINGS_LANGUAGES, SETTINGS_VERBOSITIES, MAX_CUSTOM_INSTRUCTIONS, DEFAULT_SETTINGS,
-    sessions, saveStore, refreshClientAfterLogin, beginSessionConfigChange } = deps;
+    AUTO_COMMAND_PROFILES, sessions, saveStore, refreshClientAfterLogin, beginSessionConfigChange } = deps;
   const previewTickets = new Map();
   const previewCsp = [
     "default-src 'none'",
@@ -78,9 +78,18 @@ function registerCopilotAuthRoutes(app, deps) {
     const timeContext = body.timeContext === undefined
       ? store.settings.timeContext === true
       : body.timeContext;
+    const autoCommandProfiles = body.autoCommandProfiles === undefined
+      ? (Array.isArray(store.settings.autoCommandProfiles)
+          ? store.settings.autoCommandProfiles
+          : DEFAULT_SETTINGS.autoCommandProfiles)
+      : body.autoCommandProfiles;
     if (!SETTINGS_LANGUAGES.has(body.language) || !SETTINGS_VERBOSITIES.has(body.verbosity) ||
         typeof body.instructions !== 'string' || typeof timeContext !== 'boolean' ||
-        !['manual', 'readOnly'].includes(approvalMode)) {
+        !['manual', 'readOnly', 'allowAll'].includes(approvalMode) ||
+        !Array.isArray(autoCommandProfiles) ||
+        autoCommandProfiles.length > AUTO_COMMAND_PROFILES.size ||
+        new Set(autoCommandProfiles).size !== autoCommandProfiles.length ||
+        autoCommandProfiles.some(profile => !AUTO_COMMAND_PROFILES.has(profile))) {
       throw new HttpError(400, 'pengaturan bahasa, detail jawaban, instruksi, privasi, atau mode persetujuan tidak valid');
     }
     if (body.instructions.length > MAX_CUSTOM_INSTRUCTIONS) {
@@ -91,9 +100,17 @@ function registerCopilotAuthRoutes(app, deps) {
       verbosity: body.verbosity,
       instructions: body.instructions.trim(),
       approvalMode,
-      timeContext
+      timeContext,
+      autoCommandProfiles: [...autoCommandProfiles]
     };
-    const unchanged = Object.keys(DEFAULT_SETTINGS).every(key => store.settings[key] === next[key]);
+    const unchanged = Object.keys(DEFAULT_SETTINGS).every(key => {
+      if (Array.isArray(next[key])) {
+        return Array.isArray(store.settings[key]) &&
+          store.settings[key].length === next[key].length &&
+          next[key].every((value, index) => value === store.settings[key][index]);
+      }
+      return store.settings[key] === next[key];
+    });
     if (unchanged) {
       res.json({ settings: store.settings, applied: true });
       return;

@@ -546,6 +546,18 @@ function createCopilotTools(deps) {
       skipPermission: true,
       defer: 'never'
     };
+    const enabledCommandProfiles = () => new Set(
+      store.settings && Array.isArray(store.settings.autoCommandProfiles)
+        ? store.settings.autoCommandProfiles
+        : ['inspection']
+    );
+    const availableSafeCommandActions = () => {
+      const enabledProfiles = enabledCommandProfiles();
+      return Object.entries(SAFE_COMMANDS)
+        .filter(([, spec]) => enabledProfiles.has(spec.profile))
+        .map(([action]) => action);
+    };
+    const safeCommandActions = availableSafeCommandActions();
     const assertToolAvailable = () => {
       if (chat.editorTurn) throw new Error('Gunakan respons editor; tools tidak tersedia untuk permintaan edit ini.');
     };
@@ -939,17 +951,19 @@ function createCopilotTools(deps) {
           return JSON.stringify({ opened: true, path: real });
         }
       }),
-      defineTool('run_safe_command', {
+      ...(safeCommandActions.length ? [defineTool('run_safe_command', {
         ...base,
-        description: 'Run one predefined read-only VPS inspection command without asking. These commands are also shown in the activity panel.',
+        description: 'Run one fixed inspection or test command enabled in settings, without asking. Executable and arguments are predefined; cwd stays inside the configured scope.',
         parameters: jsonSchema({
-          action: { type: 'string', enum: Object.keys(SAFE_COMMANDS) },
+          action: { type: 'string', enum: safeCommandActions },
           cwd: { type: 'string', description: 'Working directory inside the configured scope.' }
         }, ['action']),
         handler: async ({ action, cwd }, invocation) => {
           assertToolAvailable();
           const spec = SAFE_COMMANDS[action];
-          if (!spec) throw new Error('command inspeksi tidak didukung');
+          if (!spec || !availableSafeCommandActions().includes(action)) {
+            throw new Error('command preset tidak didukung atau profilnya tidak aktif');
+          }
           const dir = await checkedDirectory(cwd);
           return runCommand(chat, {
             command: [spec.program, ...spec.args].join(' '),
@@ -959,10 +973,10 @@ function createCopilotTools(deps) {
             needsApproval: false
           }, invocation && invocation.toolCallId);
         }
-      }),
+      })] : []),
       defineTool('run_command', {
         ...base,
-        description: 'Run a shell command inside the configured scope. Always ask the user for approval first; show the exact command and stream its output.',
+        description: 'Run a shell command inside the configured scope. Ask the user for approval first unless allow-all mode is enabled; show the exact command and stream its output.',
         parameters: jsonSchema({
           command: { type: 'string', description: 'Shell command to run.' },
           cwd: { type: 'string', description: 'Working directory inside the configured scope.' }
@@ -973,12 +987,13 @@ function createCopilotTools(deps) {
             throw new Error('command kosong atau terlalu panjang (maks 2000 karakter)');
           }
           const dir = await checkedDirectory(cwd);
+          const allowAll = store.settings && store.settings.approvalMode === 'allowAll';
           return runCommand(chat, {
             command: command.trim(),
             program: '/bin/bash',
             args: ['-lc', command.trim()],
             cwd: dir,
-            needsApproval: true
+            needsApproval: !allowAll
           }, invocation && invocation.toolCallId);
         }
       })

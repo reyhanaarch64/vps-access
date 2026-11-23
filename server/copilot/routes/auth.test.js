@@ -6,6 +6,14 @@ const registerCopilotAuthRoutes = require('./auth');
 
 function createRouteHarness() {
   const routes = new Map();
+  const defaultSettings = {
+    language: 'auto',
+    verbosity: 'balanced',
+    instructions: '',
+    approvalMode: 'manual',
+    timeContext: false,
+    autoCommandProfiles: ['inspection', 'checks']
+  };
   const app = {
     get: (route, handler) => routes.set('GET ' + route, handler),
     post: (route, handler) => routes.set('POST ' + route, handler),
@@ -21,11 +29,12 @@ function createRouteHarness() {
     getLoginJob: () => null,
     startLogin() {},
     enablePlaintextTokenStorage() {},
-    store: { settings: {} },
-    SETTINGS_LANGUAGES: new Set(),
-    SETTINGS_VERBOSITIES: new Set(),
+    store: { settings: { ...defaultSettings, autoCommandProfiles: [...defaultSettings.autoCommandProfiles] } },
+    SETTINGS_LANGUAGES: new Set(['auto', 'id', 'en']),
+    SETTINGS_VERBOSITIES: new Set(['concise', 'balanced', 'detailed']),
     MAX_CUSTOM_INSTRUCTIONS: 12000,
-    DEFAULT_SETTINGS: {},
+    DEFAULT_SETTINGS: defaultSettings,
+    AUTO_COMMAND_PROFILES: new Set(['inspection', 'checks']),
     sessions: new Map(),
     saveStore() {},
     refreshClientAfterLogin: async () => ({}),
@@ -68,4 +77,43 @@ test('serves HTML previews with a single-use sandboxed CSP ticket', async () => 
   const replayRes = responseHarness();
   await routes.get('GET /copilot-preview/:id')({ params: { id } }, replayRes, error => { throw error; });
   assert.equal(replayRes.response.statusCode, 404);
+});
+
+test('settings accept only unique supported auto command profiles', async () => {
+  const invalidRoutes = createRouteHarness();
+  const invalid = invalidRoutes.get('PUT /api/copilot/settings');
+  await assert.rejects(invalid({
+    body: {
+      language: 'auto',
+      verbosity: 'balanced',
+      instructions: '',
+      approvalMode: 'manual',
+      timeContext: false,
+      autoCommandProfiles: ['shell']
+    }
+  }, responseHarness()), error => error.status === 400);
+  await assert.rejects(invalid({
+    body: {
+      language: 'auto',
+      verbosity: 'balanced',
+      instructions: '',
+      approvalMode: 'manual',
+      timeContext: false,
+      autoCommandProfiles: ['inspection', 'inspection']
+    }
+  }, responseHarness()), error => error.status === 400);
+
+  const routes = createRouteHarness();
+  const res = responseHarness();
+  await routes.get('PUT /api/copilot/settings')({
+    body: {
+      language: 'auto',
+      verbosity: 'balanced',
+      instructions: '',
+      approvalMode: 'manual',
+      timeContext: false,
+      autoCommandProfiles: ['inspection']
+    }
+  }, res);
+  assert.deepEqual(res.response.body.settings.autoCommandProfiles, ['inspection']);
 });

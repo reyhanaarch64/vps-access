@@ -175,6 +175,9 @@ function createMcpPermissionHandler({ store, approvals, emit, saveStore = () => 
       return Promise.resolve({ kind: 'reject', feedback: 'Server MCP tidak lagi terpasang.' });
     }
     const approvalMode = store.settings && store.settings.approvalMode || 'manual';
+    if (approvalMode === 'allowAll') {
+      return Promise.resolve({ kind: 'approve-once' });
+    }
     if (approvalMode === 'readOnly' && tool && !tool.requireApproval && request.readOnly === true) {
       return Promise.resolve({ kind: 'approve-once' });
     }

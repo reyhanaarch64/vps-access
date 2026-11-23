@@ -493,3 +493,58 @@ test('render_visualization rolls back when persisting its activity fails', async
   assert.equal(chat.updatedAt, 123);
   assert.equal(events.length, 0);
 });
+
+test('run_safe_command exposes enabled fixed profiles and run_command still requires approval', async () => {
+  const commandCalls = [];
+  const commands = {
+    git_status: { program: 'git', args: ['status', '--short'], profile: 'inspection' },
+    node_test: { program: 'node', args: ['--test'], profile: 'checks' }
+  };
+  const store = { settings: { autoCommandProfiles: ['checks'], approvalMode: 'manual' } };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: commands,
+    MAX_COMMAND: 2000,
+    files: { async checkedDirectory(value) { return value || '/scope'; } },
+    async runCommand(_chat, options) {
+      commandCalls.push(options);
+      return 'finished';
+    },
+    guard() {},
+    store,
+    saveStore() {},
+    emit() {}
+  });
+  const tools = copilotTools({});
+  const safeCommand = tools.find(item => item.name === 'run_safe_command');
+  const shellCommand = tools.find(item => item.name === 'run_command');
+
+  assert.deepEqual(safeCommand.parameters.properties.action.enum, ['node_test']);
+  await assert.rejects(
+    safeCommand.handler({ action: 'git_status', cwd: '/scope/project' }),
+    /profilnya tidak aktif/
+  );
+  assert.equal(await safeCommand.handler(
+    { action: 'node_test', cwd: '/scope/project' },
+    { toolCallId: 'test-1' }
+  ), 'finished');
+  assert.deepEqual(commandCalls[0], {
+    command: 'node --test',
+    program: 'node',
+    args: ['--test'],
+    cwd: '/scope/project',
+    needsApproval: false
+  });
+
+  await shellCommand.handler(
+    { command: 'git status', cwd: '/scope/project' },
+    { toolCallId: 'shell-1' }
+  );
+  assert.equal(commandCalls[1].needsApproval, true);
+
+  store.settings.approvalMode = 'allowAll';
+  await shellCommand.handler(
+    { command: 'git status', cwd: '/scope/project' },
+    { toolCallId: 'shell-2' }
+  );
+  assert.equal(commandCalls[2].needsApproval, false);
+});

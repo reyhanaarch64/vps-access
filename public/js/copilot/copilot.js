@@ -1725,8 +1725,15 @@ function updateCopilotControls() {
   $('#copilotNew').disabled = !CP.authenticated || CP.busy || CP.uploadingFiles || !!CP.loading;
   $('#copilotLogin').disabled = !!CP.loading || CP.loginStarting || !!CP.loginJobId;
   $('#copilotLogin').classList.toggle('hidden', CP.authenticated);
-  $('#copilotScope').textContent = CP.scope ? 'Scope ' + CP.scope : '';
-  $('#copilotScope').classList.toggle('full', CP.scope === '/');
+  const allowAll = CP.settings && CP.settings.approvalMode === 'allowAll';
+  const scopeText = CP.scope ? 'Scope ' + CP.scope : '';
+  $('#copilotScope').textContent = allowAll
+    ? (scopeText ? scopeText + ' · semua tool' : 'semua tool aktif')
+    : scopeText;
+  $('#copilotScope').classList.toggle('full', CP.scope === '/' || allowAll);
+  $('#copilotScope').title = allowAll
+    ? 'Mode izinkan semua tool aktif: shell dan MCP jalan tanpa konfirmasi'
+    : (CP.scope ? 'Scope filesystem: ' + CP.scope : '');
 }
 async function openCopilotSettings() {
   showCopilotScreen('settings');
@@ -1770,7 +1777,20 @@ async function openCopilotSettings() {
     const behaviorSection = h('section', 'copilot-settings-section');
     behaviorSection.append(h('h2', 'copilot-settings-section-title', 'Perilaku Copilot'));
     const hint = h('div', 'copilot-settings-hint',
-      'Mode auto hanya melewati konfirmasi untuk tools MCP yang runtime tandai read-only dan sudah diizinkan. Command shell dan operasi mutating/unknown tetap meminta izin.');
+      'Auto read-only MCP hanya berlaku untuk tools yang diizinkan dan ditandai read-only oleh runtime. Command preset aktif memakai executable dan argumen tetap di dalam scope; run_command bebas dan operasi MCP mutating/unknown tetap meminta izin. Preset checks menjalankan kode tes repo, jadi aktifkan hanya untuk repo tepercaya.');
+    const activeCommandProfiles = new Set(
+      Array.isArray(settings.autoCommandProfiles) ? settings.autoCommandProfiles : ['inspection']
+    );
+    const autoInspection = toggleField(
+      'Preset inspection',
+      'Izinkan perintah inspeksi tetap, termasuk git status dan git diff --stat, tanpa konfirmasi.',
+      activeCommandProfiles.has('inspection')
+    );
+    const autoChecks = toggleField(
+      'Preset checks',
+      'Izinkan node --test di direktori kerja yang dipilih, tanpa konfirmasi.',
+      activeCommandProfiles.has('checks')
+    );
     const selectField = (label, current, options) => {
       const field = h('label', 'copilot-setting-field');
       field.append(h('span', 'copilot-setting-label', label));
@@ -1794,9 +1814,10 @@ async function openCopilotSettings() {
       ['balanced', 'Seimbang'],
       ['detailed', 'Rinci']
     ]);
-    const approvalMode = selectField('Mode persetujuan MCP', settings.approvalMode || 'manual', [
+    const approvalMode = selectField('Mode persetujuan tool', settings.approvalMode || 'manual', [
       ['manual', 'Manual · selalu minta izin'],
-      ['readOnly', 'Auto read-only · tools yang diizinkan saja']
+      ['readOnly', 'Otomatis baca saja · tool yang diizinkan'],
+      ['allowAll', 'Izinkan semua tool · tanpa konfirmasi (berisiko)']
     ]);
     const customLabel = h('label', 'copilot-setting-field');
     customLabel.append(h('span', 'copilot-setting-label', 'Prompt tambahan (system prompt)'));
@@ -1808,18 +1829,39 @@ async function openCopilotSettings() {
     customLabel.append(instructions);
     const save = h('button', 'btn copilot-settings-save', 'Simpan pengaturan');
     save.type = 'button';
-    behaviorSection.append(hint, language.field, verbosity.field, approvalMode.field, customLabel);
+    behaviorSection.append(
+      hint, language.field, verbosity.field, approvalMode.field,
+      autoInspection.field, autoChecks.field, customLabel
+    );
     form.append(navigationSection, privacySection, behaviorSection, save);
     content.replaceChildren(form);
     save.onclick = async () => {
       save.disabled = true;
       try {
+        const nextMode = approvalMode.select.value;
+        if (nextMode === 'allowAll' && (settings.approvalMode || 'manual') !== 'allowAll') {
+          const ok = await confirmD(
+            'Aktifkan izinkan semua tool?',
+            'Mode ini mengizinkan Copilot menjalankan perintah shell, menulis/menghapus file, dan memanggil semua tool MCP tanpa meminta izin lagi. Risiko tinggi. Hanya aktifkan jika kamu memahami risikonya.',
+            'Ya, aktifkan',
+            true
+          );
+          if (!ok) {
+            approvalMode.select.value = settings.approvalMode || 'manual';
+            save.disabled = false;
+            return;
+          }
+        }
         const updated = await api('PUT', '/copilot/settings', {
           language: language.select.value,
           verbosity: verbosity.select.value,
           instructions: instructions.value,
-          approvalMode: approvalMode.select.value,
-          timeContext: timeContext.input.checked
+          approvalMode: nextMode,
+          timeContext: timeContext.input.checked,
+          autoCommandProfiles: [
+            ...(autoInspection.input.checked ? ['inspection'] : []),
+            ...(autoChecks.input.checked ? ['checks'] : [])
+          ]
         });
         CP.settings = updated.settings;
         CP.autoOpenLastChat = autoOpen.input.checked;
@@ -1827,6 +1869,7 @@ async function openCopilotSettings() {
         LS.set('vpsacc_copilot_auto_open_last', CP.autoOpenLastChat ? '1' : '0');
         LS.set('vpsacc_copilot_hide_tab_menu', CP.hideTabMenu ? '1' : '0');
         chrome();
+        updateCopilotControls();
         showCopilotScreen('settings');
         toast('Pengaturan Copilot disimpan');
       } catch (e) {
@@ -1891,8 +1934,12 @@ async function loadCopilot() {
       $('#copilotLoginFlow').classList.remove('hidden');
       if (!CP.loginPollTimer) CP.loginPollTimer = setInterval(pollCopilotLogin, 700);
     }
-    const data = await api('GET', '/copilot/chats');
+    const [data, settingsResult] = await Promise.all([
+      api('GET', '/copilot/chats'),
+      api('GET', '/copilot/settings').catch(() => null)
+    ]);
     CP.chats = data.chats || [];
+    if (settingsResult && settingsResult.settings) CP.settings = settingsResult.settings;
     CP.loaded = true;
     if (CP.active && !CP.chats.some(c => c.id === CP.active)) setActiveCopilotChat(null);
     if (!CP.active && CP.chats.length) setActiveCopilotChat(CP.chats[0].id);

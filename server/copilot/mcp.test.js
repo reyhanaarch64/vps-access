@@ -316,3 +316,33 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
   assert.equal(configChangesStarted, 6);
   assert.equal(activeConfigChanges, 0);
 });
+
+test('allowAll mode auto-approves MCP tools without prompting', async () => {
+  const chat = { id: 'chat-allow-all' };
+  const events = [];
+  const store = {
+    mcpServers: [{
+      name: 'docs',
+      tools: [{ name: 'search', requireApproval: true }]
+    }],
+    settings: { approvalMode: 'allowAll' }
+  };
+  const handler = createMcpPermissionHandler({
+    store,
+    approvals: new Map(),
+    emit: (...args) => events.push(args),
+    saveStore: () => {},
+    approvalMs: 1000
+  });
+
+  assert.deepEqual(await handler(chat, {
+    kind: 'mcp',
+    serverName: 'docs',
+    toolName: 'search',
+    toolTitle: 'Search',
+    toolCallId: 'call-allow-all',
+    readOnly: false,
+    args: { query: 'x' }
+  }), { kind: 'approve-once' });
+  assert.equal(events.length, 0);
+});
