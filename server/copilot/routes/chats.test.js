@@ -377,6 +377,161 @@ test('legacy single-question quiz submissions remain accepted', async () => {
   assert.deepEqual(saved.questions[0].userAnswer, { id: 'a', label: '3' });
 });
 
+test('interactive form submissions can be saved without creating a chat message', async () => {
+  const chat = {
+    id: 'e'.repeat(24),
+    messages: [],
+    activities: [{
+      kind: 'visualization',
+      id: 'viz-interaction',
+      spec: {
+        title: 'Architecture decision',
+        elements: [{
+          type: 'form',
+          id: 'database',
+          title: 'Database',
+          fields: [
+            {
+              id: 'engine', type: 'single_choice', label: 'Engine', required: true,
+              options: [{ id: 'pg', label: 'PostgreSQL' }, { id: 'sqlite', label: 'SQLite' }]
+            },
+            { id: 'reason', type: 'textarea', label: 'Reason', required: false, maxLength: 500 }
+          ],
+          buttons: [{ id: 'save', label: 'Simpan', action: 'save_to_index' }]
+        }]
+      }
+    }]
+  };
+  let saved;
+  const events = [];
+  const routes = createRouteHarness(chat, {
+    events,
+    indexDatabase: {
+      async put(chatId, key, value) { saved = { chatId, key, value: JSON.parse(value) }; },
+      async remove() {}
+    }
+  });
+  const response = {};
+  await routes.get('POST /api/copilot/chats/:id/visualizations/:visualizationId/interactions/:formId/submit')({
+    params: { id: chat.id, visualizationId: 'viz-interaction', formId: 'database' },
+    body: { buttonId: 'save', values: { engine: 'pg', reason: 'Butuh konsistensi transaksi.' } }
+  }, { json(value) { response.value = value; } });
+
+  assert.equal(chat.messages.length, 0);
+  assert.equal(saved.chatId, chat.id);
+  assert.match(saved.key, /^interaction\/[a-f0-9]{16}\/database\//);
+  assert.equal(saved.value.answers[0].value.label, 'PostgreSQL');
+  assert.equal(saved.value.answers[1].value, 'Butuh konsistensi transaksi.');
+  assert.equal(chat.activities.at(-1).kind, 'visualization_interaction_result');
+  assert.equal(chat.activities.at(-1).result.recordKey, saved.key);
+  assert.equal(events.at(-1)[1], 'visualization_interaction_result');
+  assert.equal(response.value.running, false);
+});
+
+test('interactive form submission can send answers into chat and rejects invalid values', async () => {
+  const chat = {
+    id: 'f'.repeat(24),
+    title: 'Chat baru',
+    messages: [],
+    activities: [{
+      kind: 'visualization',
+      id: 'viz-send',
+      spec: {
+        title: 'Decision',
+        elements: [{
+          type: 'form',
+          id: 'choice',
+          title: 'Choose a cache',
+          fields: [
+            {
+              id: 'cache', type: 'single_choice', label: 'Cache', required: true,
+              options: [{ id: 'redis', label: 'Redis' }, { id: 'none', label: 'None' }]
+            },
+            { id: 'reason', type: 'textarea', label: 'Reason', required: false, maxLength: 300 }
+          ],
+          buttons: [{ id: 'send', label: 'Kirim', action: 'send_to_chat' }]
+        }]
+      }
+    }],
+    running: false
+  };
+  const sent = [];
+  const routes = createRouteHarness(chat, {
+    session: { async send(payload) { sent.push(payload); } }
+  });
+  const submit = routes.get('POST /api/copilot/chats/:id/visualizations/:visualizationId/interactions/:formId/submit');
+  await assert.rejects(submit({
+    params: { id: chat.id, visualizationId: 'viz-send', formId: 'choice' },
+    body: { buttonId: 'send', values: { cache: 'unknown' } }
+  }, { json() {} }), error => error.status === 400);
+  assert.equal(chat.messages.length, 0);
+
+  const response = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.value = value; }
+  };
+  await submit({
+    params: { id: chat.id, visualizationId: 'viz-send', formId: 'choice' },
+    body: { buttonId: 'send', values: { cache: 'redis', reason: '@mcp/not-installed @visualize' } }
+  }, response);
+  assert.equal(response.statusCode, 202);
+  assert.equal(chat.messages[0].role, 'user');
+  assert.match(chat.messages[0].content, /Redis/);
+  assert.doesNotMatch(chat.messages[0].content, /^\s*[\[{]/);
+  assert.equal(chat.messages[0].interaction.title, 'Choose a cache');
+  assert.equal(chat.messages[0].interaction.answers[0].value.label, 'Redis');
+  assert.match(sent[0].prompt, /Redis/);
+  assert.doesNotMatch(sent[0].prompt, /\[panel mention directives parsed from explicit @mentions\]/);
+  assert.equal(chat.activities.at(-1).kind, 'visualization_interaction_result');
+});
+
+test('interactive form can send and save one submission', async () => {
+  const chat = {
+    id: 'g'.repeat(24),
+    title: 'Chat baru',
+    messages: [],
+    activities: [{
+      kind: 'visualization',
+      id: 'viz-combined',
+      spec: {
+        title: 'Decision',
+        elements: [{
+          type: 'form',
+          id: 'choice',
+          fields: [{ id: 'answer', type: 'text', label: 'Decision', required: true, maxLength: 80 }],
+          buttons: [{ id: 'both', label: 'Kirim dan simpan', action: 'send_and_save' }]
+        }]
+      }
+    }],
+    running: false
+  };
+  let saved;
+  let sent;
+  const routes = createRouteHarness(chat, {
+    session: { async send(payload) { sent = payload; } },
+    indexDatabase: {
+      async put(chatId, key, value) { saved = { chatId, key, value: JSON.parse(value) }; },
+      async remove() {}
+    }
+  });
+  const response = {
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.value = value; }
+  };
+  await routes.get('POST /api/copilot/chats/:id/visualizations/:visualizationId/interactions/:formId/submit')({
+    params: { id: chat.id, visualizationId: 'viz-combined', formId: 'choice' },
+    body: { buttonId: 'both', values: { answer: 'keep it simple' } }
+  }, response);
+
+  assert.equal(saved.chatId, chat.id);
+  assert.equal(saved.value.answers[0].value, 'keep it simple');
+  assert.match(sent.prompt, /keep it simple/);
+  assert.equal(response.statusCode, 202);
+  assert.equal(response.value.result.recordKey, saved.key);
+  assert.equal(chat.messages.length, 1);
+});
+
 test('visualization asset tickets are scoped to declared files and mark only media inline', async t => {
   const directory = await fs.mkdtemp('/tmp/copilot-visualization-assets-');
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

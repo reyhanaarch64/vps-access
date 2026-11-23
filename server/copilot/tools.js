@@ -8,8 +8,10 @@ const { MAX_MEDIA_BYTES, mediaTypeForPath } = require('./media-store');
 
 const VISUALIZATION_TYPES = new Set([
   'heading', 'text', 'rich_text', 'diagram', 'svg', 'html_render', 'icon', 'motion', 'divider', 'metric', 'progress',
-  'status', 'chart', 'pie', 'range', 'button', 'quiz', 'download', 'media'
+  'status', 'chart', 'pie', 'range', 'button', 'form', 'quiz', 'download', 'media'
 ]);
+const VISUALIZATION_TOOL_TYPES = [...VISUALIZATION_TYPES].filter(type => type !== 'quiz');
+const INTERACTION_ACTIONS = new Set(['send_to_chat', 'save_to_index', 'send_and_save', 'reset']);
 const VISUALIZATION_TONES = new Set(['neutral', 'success', 'warning', 'danger', 'accent']);
 const VISUALIZATION_ANIMATIONS = new Set(['pulse', 'float', 'spin', 'bounce', 'glow', 'shimmer']);
 
@@ -311,6 +313,88 @@ function normalizeVisualization(input) {
         button.message = shortText(element.message, 'pesan tombol', 400);
       }
       return button;
+    }
+    if (element.type === 'form') {
+      const id = normalizeKey(element.id);
+      if (!id) throw new Error('id form visualisasi wajib diisi');
+      if (!Array.isArray(element.fields) || !element.fields.length || element.fields.length > 20) {
+        throw new Error('form visualisasi harus memiliki 1-20 field');
+      }
+      const fieldIds = new Set();
+      const fields = element.fields.map(field => {
+        if (!field || typeof field !== 'object' || Array.isArray(field) ||
+            !['text', 'textarea', 'single_choice', 'multiple_choice'].includes(field.type)) {
+          throw new Error('jenis field form visualisasi tidak didukung');
+        }
+        const fieldId = normalizeKey(field.id);
+        if (!fieldId || fieldIds.has(fieldId)) {
+          throw new Error('id field form duplikat atau tidak valid');
+        }
+        fieldIds.add(fieldId);
+        const normalized = {
+          id: fieldId,
+          type: field.type,
+          label: shortText(field.label, 'label field form', 160),
+          required: field.required !== false,
+          placeholder: typeof field.placeholder === 'string' ? field.placeholder.slice(0, 160) : ''
+        };
+        if (field.type === 'text' || field.type === 'textarea') {
+          if (field.maxLength !== undefined && !Number.isInteger(field.maxLength)) {
+            throw new Error('batas panjang field form harus bilangan bulat');
+          }
+          normalized.maxLength = field.maxLength === undefined
+            ? 3000
+            : finite(field.maxLength, 'batas panjang field form', 1, 3000);
+        } else {
+          if (!Array.isArray(field.options) || field.options.length < 2 || field.options.length > 12) {
+            throw new Error('field pilihan form harus memiliki 2-12 opsi');
+          }
+          const optionIds = new Set();
+          normalized.options = field.options.map(option => {
+            if (!option || typeof option !== 'object' || Array.isArray(option)) {
+              throw new Error('opsi field form tidak valid');
+            }
+            const optionId = normalizeKey(option.id);
+            if (!optionId || optionIds.has(optionId)) {
+              throw new Error('id opsi field form duplikat atau tidak valid');
+            }
+            optionIds.add(optionId);
+            return { id: optionId, label: shortText(option.label, 'label opsi form', 160) };
+          });
+        }
+        return normalized;
+      });
+      if (!Array.isArray(element.buttons) || !element.buttons.length || element.buttons.length > 4) {
+        throw new Error('form visualisasi harus memiliki 1-4 tombol');
+      }
+      const buttonIds = new Set();
+      const buttons = element.buttons.map(button => {
+        if (!button || typeof button !== 'object' || Array.isArray(button) ||
+            !INTERACTION_ACTIONS.has(button.action)) {
+          throw new Error('aksi tombol form tidak didukung');
+        }
+        const buttonId = normalizeKey(button.id);
+        if (!buttonId || buttonIds.has(buttonId)) {
+          throw new Error('id tombol form duplikat atau tidak valid');
+        }
+        buttonIds.add(buttonId);
+        return {
+          id: buttonId,
+          label: shortText(button.label, 'label tombol form', 64),
+          action: button.action
+        };
+      });
+      if (!buttons.some(button => button.action !== 'reset')) {
+        throw new Error('form visualisasi harus memiliki tombol submit');
+      }
+      return {
+        type: element.type,
+        ...decoration({ ...element, id }),
+        title: typeof element.title === 'string' ? element.title.slice(0, 120) : '',
+        description: typeof element.description === 'string' ? element.description.slice(0, 240) : '',
+        fields,
+        buttons
+      };
     }
     if (element.type === 'download') {
       const filePath = shortText(element.path, 'path unduhan', 4096);
@@ -693,7 +777,7 @@ function createCopilotTools(deps) {
       }),
       defineTool('index_database', {
         ...base,
-        description: 'Manage this chat’s temporary server-side text index database (20 MiB quota per chat; records expire after 12 hours). Use list, get, search, put, and delete for temporary quiz results and other text records. Reads return bounded pages; use nextOffset to continue.',
+        description: 'Manage this chat’s temporary server-side text index database (20 MiB quota per chat; records expire after 12 hours). Use list, get, search, put, and delete for saved interactive-form submissions and other temporary text records. Reads return bounded pages; use nextOffset to continue.',
         parameters: jsonSchema({
           operation: { type: 'string', enum: ['list', 'get', 'search', 'put', 'delete'] },
           key: { type: 'string', maxLength: 160, description: 'Stable record key for get, put, or delete.' },
@@ -757,7 +841,7 @@ function createCopilotTools(deps) {
       }),
       defineTool('render_visualization', {
         ...base,
-        description: 'Render native interactive chat visualizations, including Mermaid diagrams and flowcharts, sanitized SVG drawings, isolated sandboxed HTML previews, batch choice/essay quizzes, safe Markdown, local downloads, and media from scoped files or public HTTPS CDNs. Provide Mermaid or SVG source in a diagram/svg element code field. For html_render, provide a complete HTML fragment/document in html; it runs in an opaque sandbox with no fetch/XHR/WebSocket and only approved asset CDNs, so do not depend on network APIs. Its viewport is the chat bubble width and height is 160-520px (default 320px). Quiz keys stay private until submission; review answers using their index_database record.',
+        description: 'Render native chat visualizations, including interactive forms with text, textarea, single/multiple choice fields and built-in buttons that send answers to chat, save them in index_database, or both. Forms can be combined with charts, diagrams, text, and other supported elements. Also supports Mermaid diagrams, sanitized SVG drawings, isolated sandboxed HTML previews, safe Markdown, local downloads, and media from scoped files or public HTTPS CDNs. Form button actions are fixed built-ins, never custom code. Provide Mermaid or SVG source in a diagram/svg element code field. For html_render, provide a complete HTML fragment/document in html; it runs in an opaque sandbox with no fetch/XHR/WebSocket and only approved asset CDNs, so do not depend on network APIs. Its viewport is the chat bubble width and height is 160-520px (default 320px).',
         parameters: jsonSchema({
           title: { type: 'string', maxLength: 100, description: 'Short title shown at the top of the visualization.' },
           description: { type: 'string', maxLength: 240, description: 'Optional subtitle.' },
@@ -767,13 +851,13 @@ function createCopilotTools(deps) {
             minItems: 1,
             maxItems: 24,
             items: jsonSchema({
-              type: { type: 'string', enum: [...VISUALIZATION_TYPES], description: 'heading, text, rich_text, diagram (Mermaid), svg (sanitized inline SVG), html_render (isolated HTML preview), icon, motion, divider, metric, progress, status, chart, pie, range, button, quiz, download, or media.' },
-              id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$', description: 'Unique targetable element id. Required for quiz elements.' },
+              type: { type: 'string', enum: VISUALIZATION_TOOL_TYPES, description: 'heading, text, rich_text, diagram (Mermaid), svg (sanitized inline SVG), html_render (isolated HTML preview), icon, motion, divider, metric, progress, status, chart, pie, range, button, form (interactive fields and built-in actions), download, or media.' },
+              id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$', description: 'Unique targetable element id. Required for form elements.' },
               target: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$', description: 'Target element id for range or toggle button elements.' },
               action: { type: 'string', enum: ['toggle', 'send_to_ai'], description: 'Button action: toggle a target element or send a fixed prompt to Copilot.' },
               message: { type: 'string', maxLength: 400, description: 'Fixed chat prompt used by send_to_ai buttons.' },
               title: { type: 'string', maxLength: 120, description: 'Chart title.' },
-              question: { type: 'string', maxLength: 300, description: 'Question shown by a quiz element.' },
+              description: { type: 'string', maxLength: 240, description: 'Optional description for an interactive form.' },
               text: { type: 'string', maxLength: 4000, description: 'Text for heading (max 120 chars) or text (max 4000 chars). Text elements may opt into Markdown with markdown=true.' },
               code: { type: 'string', maxLength: 16000, description: 'Mermaid source for diagram elements (max 12000 chars, no Markdown fence) or inline SVG markup for svg elements (max 16000 chars).' },
               html: { type: 'string', maxLength: 24000, description: 'HTML source for html_render. Runs in an opaque sandboxed iframe; fetch, XHR, WebSocket, and unapproved external assets are blocked. Use responsive CSS for the bubble-width viewport.' },
@@ -797,40 +881,37 @@ function createCopilotTools(deps) {
               tone: { type: 'string', enum: [...VISUALIZATION_TONES], description: 'Optional accent: neutral, success, warning, danger, or accent.' },
               labels: { type: 'array', items: { type: 'string', maxLength: 48 }, maxItems: 12, description: 'Chart bar labels.' },
               values: { type: 'array', items: { type: 'number' }, maxItems: 12, description: 'Chart or pie chart values, aligned with labels.' },
-              answer: { type: 'string', maxLength: 32, description: 'Correct option id for a quiz.' },
-              explanation: { type: 'string', maxLength: 500, description: 'Optional explanation shown after a quiz submission.' },
-              options: {
-                type: 'array',
-                minItems: 2,
-                maxItems: 8,
-                items: jsonSchema({
-                  id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$' },
-                  label: { type: 'string', maxLength: 120 }
-                }, ['id', 'label'])
-              },
-              questions: {
+              fields: {
                 type: 'array',
                 minItems: 1,
                 maxItems: 20,
                 items: jsonSchema({
                   id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$' },
-                  type: { type: 'string', enum: ['choice', 'essay'] },
-                  question: { type: 'string', maxLength: 300 },
-                  points: { type: 'number', exclusiveMinimum: 0, maximum: 100 },
+                  type: { type: 'string', enum: ['text', 'textarea', 'single_choice', 'multiple_choice'] },
+                  label: { type: 'string', maxLength: 160 },
+                  required: { type: 'boolean' },
+                  placeholder: { type: 'string', maxLength: 160 },
+                  maxLength: { type: 'integer', minimum: 1, maximum: 3000 },
                   options: {
                     type: 'array',
                     minItems: 2,
-                    maxItems: 8,
+                    maxItems: 12,
                     items: jsonSchema({
                       id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$' },
-                      label: { type: 'string', maxLength: 120 }
+                      label: { type: 'string', maxLength: 160 }
                     }, ['id', 'label'])
-                  },
-                  answer: { type: 'string', maxLength: 32, description: 'Correct option id, kept private until submission.' },
-                  explanation: { type: 'string', maxLength: 500 },
-                  rubric: { type: 'string', maxLength: 1000, description: 'Private grading criteria for an essay answer.' },
-                  expectedAnswer: { type: 'string', maxLength: 1000, description: 'Private example answer or key concepts for essay grading.' }
-                }, ['id', 'type', 'question'])
+                  }
+                }, ['id', 'type', 'label'])
+              },
+              buttons: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 4,
+                items: jsonSchema({
+                  id: { type: 'string', maxLength: 32, pattern: '^[a-zA-Z0-9_-]+$' },
+                  label: { type: 'string', maxLength: 64 },
+                  action: { type: 'string', enum: [...INTERACTION_ACTIONS] }
+                }, ['id', 'label', 'action'])
               },
               parts: {
                 type: 'array',

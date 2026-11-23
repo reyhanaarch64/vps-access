@@ -40,6 +40,77 @@ function buildTimeContext(chat, sentAt, timezoneOffset) {
   return lines.join('\n') + '\n\n';
 }
 
+function normalizeInteractionAnswers(form, input, HttpError) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'jawaban interaksi tidak valid');
+  }
+  const fieldIds = new Set(form.fields.map(field => field.id));
+  if (Object.keys(input).some(key => !fieldIds.has(key))) {
+    throw new HttpError(400, 'jawaban interaksi berisi field yang tidak dikenal');
+  }
+  return form.fields.map(field => {
+    const supplied = Object.hasOwn(input, field.id) ? input[field.id] : undefined;
+    if (field.type === 'text' || field.type === 'textarea') {
+      if (supplied === undefined && !field.required) {
+        return { id: field.id, label: field.label, type: field.type, value: '' };
+      }
+      if (typeof supplied !== 'string' || supplied.length > field.maxLength) {
+        throw new HttpError(400, 'jawaban teks untuk "' + field.label + '" tidak valid');
+      }
+      const value = supplied.trim();
+      if (field.required && !value) {
+        throw new HttpError(400, 'field "' + field.label + '" wajib diisi');
+      }
+      return { id: field.id, label: field.label, type: field.type, value };
+    }
+    if (field.type === 'single_choice') {
+      if (supplied === undefined && !field.required) {
+        return { id: field.id, label: field.label, type: field.type, value: null };
+      }
+      const option = field.options.find(item => item.id === supplied);
+      if (!option) throw new HttpError(400, 'pilihan untuk "' + field.label + '" tidak valid');
+      return {
+        id: field.id,
+        label: field.label,
+        type: field.type,
+        value: { id: option.id, label: option.label }
+      };
+    }
+    if (field.type === 'multiple_choice') {
+      if (supplied === undefined && !field.required) {
+        return { id: field.id, label: field.label, type: field.type, value: [] };
+      }
+      if (!Array.isArray(supplied) || supplied.length > field.options.length ||
+          new Set(supplied).size !== supplied.length) {
+        throw new HttpError(400, 'pilihan untuk "' + field.label + '" tidak valid');
+      }
+      const selected = supplied.map(id => field.options.find(option => option.id === id));
+      if (selected.some(option => !option) || (field.required && !selected.length)) {
+        throw new HttpError(400, 'pilihan untuk "' + field.label + '" tidak valid');
+      }
+      return {
+        id: field.id,
+        label: field.label,
+        type: field.type,
+        value: selected.map(option => ({ id: option.id, label: option.label }))
+      };
+    }
+    throw new HttpError(400, 'jenis field interaksi tidak didukung');
+  });
+}
+
+function interactionPrompt(form, answers) {
+  const rows = answers.map(answer => {
+    const value = answer.type === 'single_choice'
+      ? answer.value.label
+      : answer.type === 'multiple_choice'
+        ? answer.value.map(option => option.label).join(', ')
+        : answer.value;
+    return '- ' + answer.label + ': ' + (value || '(kosong)');
+  });
+  return 'Jawaban dari panel interaktif "' + (form.title || form.id) + '":\n' + rows.join('\n');
+}
+
 function registerCopilotChatRoutes(app, deps) {
   const { wrap, HttpError, guard, MAX_PROMPT, MAX_FILE, path, fsp, store, createChatRecord,
     getChat, approvals, getClient, sessions, saveStore, emit, getSession, crypto,
@@ -439,54 +510,42 @@ function registerCopilotChatRoutes(app, deps) {
     res.json({ ok: true });
   }));
 
-  app.post('/api/copilot/chats/:id/messages', wrap(async (req, res) => {
+  async function sendUserMessage(chat, message, files, timezoneOffset, extraActivity, parseMentions = true, interaction = null) {
     assertSessionConfigReady();
-    const chat = getChat(req.params.id);
     if (chat.running) throw new HttpError(409, 'Copilot masih memproses pesan sebelumnya');
-    const prompt = req.body && req.body.message;
-    const fileIds = req.body && req.body.fileIds !== undefined ? req.body.fileIds : [];
-    if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT ||
-        !Array.isArray(fileIds) || fileIds.some(id => typeof id !== 'string') ||
-        new Set(fileIds).size !== fileIds.length ||
-        (!prompt.trim() && !fileIds.length)) {
-      throw new HttpError(400, 'pesan kosong atau terlalu panjang (maks 12000 karakter)');
+    let directives = { visualize: false, search: false, memory: false, mcpServers: [] };
+    if (parseMentions) {
+      try { directives = parseCopilotMentions(message, store.mcpServers); }
+      catch (error) { throw new HttpError(400, error.message); }
     }
-    const files = [];
-    for (const id of fileIds) {
-      const file = fileStore && await fileStore.getPath(id);
-      if (!file || file.chatId !== chat.id) throw new HttpError(404, 'file tidak ditemukan atau sudah tidak tersedia');
-      files.push(file);
-    }
-    const message = prompt.trim();
-    let directives;
-    try { directives = parseCopilotMentions(message, store.mcpServers); }
-    catch (error) { throw new HttpError(400, error.message); }
     const session = await getSession(chat);
     assertSessionConfigReady();
     const previousTitle = chat.title;
     const previousUpdatedAt = chat.updatedAt;
+    const previousMessages = chat.messages;
+    const previousActivities = chat.activities;
     const sentAt = Date.now();
-    const timezoneOffset = req.body && Number.isInteger(req.body.timezoneOffset)
-      ? req.body.timezoneOffset
-      : null;
     const timeContext = buildTimeContext(chat, sentAt, timezoneOffset);
     const stoppedContext = chat.pendingUserStopContext
       ? '\n\n<previous_response_status>\n' +
         'The user stopped your previous response before it was complete. Its last text is partial, not a completed answer. ' +
         'Treat it as context and respond to the user’s latest request.\n</previous_response_status>'
       : '';
-    chat.messages.push({
+    chat.messages = [...(Array.isArray(chat.messages) ? chat.messages : []), {
       role: 'user',
       content: message,
       files: files.map(file => ({
         id: file.id, originalName: file.originalName, category: file.category,
         mimeType: file.mimeType, size: file.size, available: file.available
       })),
+      ...(interaction ? { interaction } : {}),
       at: sentAt
-    });
+    }];
     if (chat.title === 'Chat baru') {
       chat.title = (message || files[0]?.originalName || 'File').replace(/\s+/g, ' ').slice(0, 64);
     }
+    chat.activities = Array.isArray(chat.activities) ? chat.activities : [];
+    if (extraActivity) chat.activities = [...chat.activities, extraActivity].slice(-1000);
     chat.updatedAt = Date.now();
     chat.running = true;
     chat.liveAssistant = '';
@@ -495,7 +554,8 @@ function registerCopilotChatRoutes(app, deps) {
     chat.activeMcpServerRestriction = directives.mcpServers;
     try { saveStore(); }
     catch (error) {
-      chat.messages.pop();
+      chat.messages = previousMessages;
+      chat.activities = previousActivities;
       chat.title = previousTitle;
       chat.updatedAt = previousUpdatedAt;
       chat.running = false;
@@ -505,6 +565,11 @@ function registerCopilotChatRoutes(app, deps) {
       throw error;
     }
     emit(chat, 'turn_start', { turnId: chat.activeTurnId });
+    if (extraActivity) emit(chat, 'visualization_interaction_result', {
+      visualizationId: extraActivity.visualizationId,
+      formId: extraActivity.formId,
+      result: extraActivity.result
+    });
     try {
       const fileContext = files.length
         ? '\n\n<uploaded_files>\n' + files.map(file => {
@@ -544,7 +609,137 @@ function registerCopilotChatRoutes(app, deps) {
       saveStore();
       throw error;
     }
+  }
+
+  app.post('/api/copilot/chats/:id/messages', wrap(async (req, res) => {
+    const chat = getChat(req.params.id);
+    const prompt = req.body && req.body.message;
+    const fileIds = req.body && req.body.fileIds !== undefined ? req.body.fileIds : [];
+    if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT ||
+        !Array.isArray(fileIds) || fileIds.some(id => typeof id !== 'string') ||
+        new Set(fileIds).size !== fileIds.length ||
+        (!prompt.trim() && !fileIds.length)) {
+      throw new HttpError(400, 'pesan kosong atau terlalu panjang (maks 12000 karakter)');
+    }
+    const files = [];
+    for (const id of fileIds) {
+      const file = fileStore && await fileStore.getPath(id);
+      if (!file || file.chatId !== chat.id) throw new HttpError(404, 'file tidak ditemukan atau sudah tidak tersedia');
+      files.push(file);
+    }
+    const message = prompt.trim();
+    const timezoneOffset = req.body && Number.isInteger(req.body.timezoneOffset)
+      ? req.body.timezoneOffset
+      : null;
+    await sendUserMessage(chat, message, files, timezoneOffset);
     res.status(202).json({ ok: true, running: true });
+  }));
+
+  app.post('/api/copilot/chats/:id/visualizations/:visualizationId/interactions/:formId/submit', wrap(async (req, res) => {
+    const chat = getChat(req.params.id);
+    const visualization = chat.activities.find(activity =>
+      activity.kind === 'visualization' && activity.id === req.params.visualizationId
+    );
+    if (!visualization) throw new HttpError(404, 'visualisasi tidak ditemukan');
+    const elements = visualization.spec && Array.isArray(visualization.spec.elements)
+      ? visualization.spec.elements
+      : [];
+    const form = elements.find(element => element.type === 'form' && element.id === req.params.formId);
+    if (!form) throw new HttpError(404, 'form interaksi tidak ditemukan');
+    if ((chat.activities || []).some(activity =>
+      activity.kind === 'visualization_interaction_result' &&
+      activity.visualizationId === visualization.id &&
+      activity.formId === form.id
+    )) {
+      throw new HttpError(409, 'form interaksi ini sudah pernah dikirim');
+    }
+    const body = req.body || {};
+    if (typeof body.buttonId !== 'string') throw new HttpError(400, 'tombol interaksi tidak valid');
+    const button = form.buttons.find(item => item.id === body.buttonId);
+    if (!button || button.action === 'reset') throw new HttpError(400, 'aksi tombol interaksi tidak valid');
+    const answers = normalizeInteractionAnswers(form, body.values, HttpError);
+    const answerBytes = Buffer.byteLength(JSON.stringify(answers));
+    if (answerBytes > 20000) throw new HttpError(413, 'jawaban form terlalu besar');
+
+    const shouldSave = button.action === 'save_to_index' || button.action === 'send_and_save';
+    const shouldSend = button.action === 'send_to_chat' || button.action === 'send_and_save';
+    if (shouldSend && chat.running) throw new HttpError(409, 'Copilot masih memproses pesan sebelumnya');
+    const message = shouldSend ? interactionPrompt(form, answers) : '';
+    if (message.length > MAX_PROMPT) throw new HttpError(413, 'jawaban form terlalu besar untuk dikirim ke chat');
+
+    const submittedAt = Date.now();
+    let recordKey = null;
+    if (shouldSave) {
+      if (!indexDatabase) throw new HttpError(503, 'index database per chat belum tersedia');
+      const visualizationKey = crypto.createHash('sha256').update(visualization.id).digest('hex').slice(0, 16);
+      recordKey = 'interaction/' + visualizationKey + '/' + form.id + '/' +
+        submittedAt + '-' + crypto.randomBytes(6).toString('hex');
+      await indexDatabase.put(chat.id, recordKey, JSON.stringify({
+        type: 'interaction_submission',
+        visualizationTitle: visualization.spec.title || '',
+        formId: form.id,
+        title: form.title || '',
+        submittedAt,
+        answers
+      }));
+    }
+    const result = {
+      formId: form.id,
+      action: button.action,
+      submittedAt,
+      ...(recordKey ? { recordKey } : {})
+    };
+    const activity = {
+      kind: 'visualization_interaction_result',
+      id: crypto.randomBytes(12).toString('hex'),
+      visualizationId: visualization.id,
+      formId: form.id,
+      result,
+      startedAt: submittedAt
+    };
+    if (shouldSend) {
+      try {
+        await sendUserMessage(chat, message, [], body.timezoneOffset, activity, false, {
+          title: form.title || visualization.spec.title || 'Jawaban form',
+          answers
+        });
+      } catch (error) {
+        if (recordKey && !(chat.activities || []).includes(activity)) {
+          try { await indexDatabase.remove(chat.id, recordKey); }
+          catch (cleanupError) {
+            throw new AggregateError([error, cleanupError],
+              'jawaban gagal dikirim dan record index database juga gagal dibersihkan');
+          }
+        }
+        throw error;
+      }
+      res.status(202).json({ result, running: true });
+      return;
+    }
+
+    const previousActivities = chat.activities;
+    const previousUpdatedAt = chat.updatedAt;
+    chat.activities = [...(Array.isArray(previousActivities) ? previousActivities : []), activity].slice(-1000);
+    chat.updatedAt = submittedAt;
+    try { saveStore(); }
+    catch (error) {
+      chat.activities = previousActivities;
+      chat.updatedAt = previousUpdatedAt;
+      if (recordKey) {
+        try { await indexDatabase.remove(chat.id, recordKey); }
+        catch (cleanupError) {
+          throw new AggregateError([error, cleanupError],
+            'jawaban gagal disimpan dan record index database juga gagal dibersihkan');
+        }
+      }
+      throw error;
+    }
+    emit(chat, 'visualization_interaction_result', {
+      visualizationId: visualization.id,
+      formId: form.id,
+      result
+    });
+    res.json({ result, running: false });
   }));
 
   app.post('/api/copilot/chats/:id/stop', wrap(async (req, res) => {

@@ -31,6 +31,7 @@ function setView(view) {
 
 const CP = {
   chats: [], active: LS.get('vpsacc_copilot_active', null), after: 0, replayUntil: 0, replayAssistantThroughSeq: 0, pollTimer: null, polling: false, loaded: false, chatLoadSeq: 0,
+  chatSelectionMode: false, selectedChatIds: new Set(), chatPressTimer: null, chatPressStart: null, suppressChatClickId: null, chatClickSuppressTimer: null, bulkDeletingChats: false,
   assistantNode: null, assistantText: '', assistantSegment: null, activities: new Map(), workDrawer: null, workList: null, commandStates: new Map(),
   mcpApprovals: new Map(), assistantMessageIds: new Set(), visualizations: new Set(), webSearches: new Set(), busy: false, stoppingChatId: null, authenticated: false,
   mentionServers: [], mentionServersAt: 0, mentionServersPromise: null,
@@ -874,6 +875,25 @@ function updateCopilotQuizResult(card, result) {
   };
   box.append(ask);
 }
+function updateCopilotInteractionResult(card, result) {
+  const form = [...card.querySelectorAll('.copilot-visualization-form')]
+    .find(element => element.dataset.formId === result.formId);
+  if (!form) return;
+  form.dataset.submitted = 'true';
+  $$('input, textarea, button', form).forEach(element => { element.disabled = true; });
+  const box = $('.copilot-interaction-result', form);
+  box.replaceChildren();
+  if (result.action === 'save_to_index') {
+    box.append(h('strong', null, 'jawaban tersimpan di index database.'));
+  } else if (result.action === 'send_and_save') {
+    box.append(h('strong', null, 'jawaban dikirim ke chat dan tersimpan.'));
+  } else {
+    box.append(h('strong', null, 'jawaban dikirim ke chat.'));
+  }
+  if (result.recordKey) {
+    box.append(h('small', null, 'copilot bisa membacanya saat lu minta · key: ' + result.recordKey));
+  }
+}
 function getCopilotQuizQuestions(element) {
   if (Array.isArray(element.questions)) return element.questions;
   if (typeof element.question === 'string' && Array.isArray(element.options)) {
@@ -957,6 +977,111 @@ function createCopilotQuizNode(card, element) {
   };
   quiz.append(submit, result);
   return decorateCopilotVisualizationElement(quiz, element);
+}
+function createCopilotInteractionFormNode(card, element) {
+  const form = h('section', 'copilot-visualization-form');
+  form.dataset.formId = element.id;
+  if (element.title) form.append(h('strong', 'copilot-interaction-title', element.title));
+  if (element.description) form.append(h('p', 'copilot-interaction-description', element.description));
+  const controls = [];
+  (element.fields || []).forEach(field => {
+    const block = h('fieldset', 'copilot-interaction-field');
+    block.dataset.fieldId = field.id;
+    if (field.type === 'single_choice' || field.type === 'multiple_choice') {
+      block.append(h('legend', 'copilot-interaction-label', field.label || ''));
+      const options = h('div', 'copilot-interaction-options');
+      const inputType = field.type === 'single_choice' ? 'radio' : 'checkbox';
+      const name = 'copilot-form-' + Math.random().toString(36).slice(2);
+      (field.options || []).forEach(option => {
+        const label = h('label', 'copilot-interaction-option');
+        const input = h('input');
+        input.type = inputType;
+        input.name = name;
+        input.value = option.id;
+        input.required = inputType === 'radio' && field.required === true;
+        label.append(input, h('span', null, option.label));
+        options.append(label);
+      });
+      block.append(options);
+    } else {
+      const label = h('label', 'copilot-interaction-label', field.label || '');
+      const input = h(field.type === 'textarea' ? 'textarea' : 'input', 'copilot-interaction-text');
+      if (field.type === 'text') input.type = 'text';
+      input.maxLength = Math.max(1, Math.min(3000, Number(field.maxLength) || 3000));
+      input.required = field.required !== false;
+      input.placeholder = field.placeholder || '';
+      if (field.type === 'textarea') input.rows = 3;
+      label.append(input);
+      block.append(label);
+    }
+    controls.push({ field, block });
+    form.append(block);
+  });
+  const buttons = h('div', 'copilot-interaction-buttons');
+  const result = h('div', 'copilot-interaction-result');
+  const resetFields = () => {
+    controls.forEach(({ block }) => {
+      $$('input, textarea', block).forEach(input => {
+        if (input.type === 'radio' || input.type === 'checkbox') input.checked = false;
+        else input.value = '';
+      });
+    });
+    result.replaceChildren();
+  };
+  (element.buttons || []).forEach(action => {
+    const button = h('button', 'btn' + (action.action === 'reset' ? ' secondary' : ''),
+      action.label || 'kirim');
+    button.type = 'button';
+    button.classList.add('copilot-interaction-submit');
+    button.onclick = async () => {
+      if (action.action === 'reset') {
+        resetFields();
+        return;
+      }
+      if (form.dataset.submitted === 'true' || !CP.active || CP.busy || CP.uploadingFiles) return;
+      const values = Object.create(null);
+      controls.forEach(({ field, block }) => {
+        if (field.type === 'text' || field.type === 'textarea') {
+          values[field.id] = $('input, textarea', block).value;
+        } else if (field.type === 'single_choice') {
+          const selected = $('input[type="radio"]:checked', block);
+          if (selected) values[field.id] = selected.value;
+        } else {
+          values[field.id] = $$('input[type="checkbox"]:checked', block).map(input => input.value);
+        }
+      });
+      const chatId = CP.active;
+      CP.busy = true;
+      updateCopilotControls();
+      button.disabled = true;
+      result.replaceChildren();
+      try {
+        const response = await api(
+          'POST',
+          '/copilot/chats/' + encodeURIComponent(chatId) +
+            '/visualizations/' + encodeURIComponent(card.dataset.visualizationId) +
+            '/interactions/' + encodeURIComponent(element.id) + '/submit',
+          { buttonId: action.id, values, timezoneOffset: new Date().getTimezoneOffset() }
+        );
+        updateCopilotInteractionResult(card, response.result || {});
+        if (response.running) {
+          const chat = CP.chats.find(item => item.id === chatId);
+          if (chat) chat.running = true;
+          updateCopilotControls();
+          if (CP.active === chatId) await loadCopilotChat(chatId, { quiet: true });
+        }
+      } catch (error) {
+        toast(error.message || 'jawaban interaksi gagal dikirim', 'err');
+        button.disabled = false;
+      } finally {
+        CP.busy = false;
+        updateCopilotControls();
+      }
+    };
+    buttons.append(button);
+  });
+  form.append(buttons, result);
+  return decorateCopilotVisualizationElement(form, element);
 }
 function copilotVisualizationAssetTicket(card, element) {
   if (!CP.active || !element.assetId || !card.dataset.visualizationId) {
@@ -1125,6 +1250,8 @@ function copilotVisualizationNode(spec, id) {
       content.append(h('h4', 'copilot-visualization-section', element.title || 'Pie chart'), decorateCopilotVisualizationElement(layout, element));
     } else if (element.type === 'quiz') {
       content.append(createCopilotQuizNode(card, element));
+    } else if (element.type === 'form') {
+      content.append(createCopilotInteractionFormNode(card, element));
     } else if (element.type === 'button') {
       const button = h('button', 'btn copilot-visualization-button', element.label || 'aksi');
       button.type = 'button';
@@ -1366,7 +1493,53 @@ function attachCopilotMessageActions(row, rawText) {
     openCopilotMessageActions(row, row.dataset.rawText || rawText);
   });
 }
-function copilotMessage(role, text, timestamp, files) {
+function renderCopilotInteractionMessage(body, interaction) {
+  const card = h('section', 'copilot-interaction-message');
+  if (interaction && typeof interaction.title === 'string' && interaction.title) {
+    card.append(h('strong', 'copilot-interaction-message-title', interaction.title));
+  }
+  const answers = Array.isArray(interaction && interaction.answers) ? interaction.answers : [];
+  answers.forEach(answer => {
+    if (!answer || typeof answer.label !== 'string') return;
+    const row = h('div', 'copilot-interaction-message-answer');
+    row.append(h('span', 'copilot-interaction-message-label', answer.label));
+    const value = answer.type === 'single_choice'
+      ? answer.value && answer.value.label
+      : answer.type === 'multiple_choice' && Array.isArray(answer.value)
+        ? answer.value.map(option => typeof option === 'string' ? option : option && option.label)
+          .filter(label => typeof label === 'string').join(', ')
+        : answer.value;
+    row.append(h('span', 'copilot-interaction-message-value',
+      typeof value === 'string' && value ? value : '(kosong)'));
+    card.append(row);
+  });
+  body.append(card);
+}
+function parseLegacyInteractionMessage(text) {
+  const match = /^jawaban dari panel interaktif "([^"]+)":\s*(\[[\s\S]*\])$/.exec(text || '');
+  if (!match) return null;
+  try {
+    const answers = JSON.parse(match[2]);
+    if (!Array.isArray(answers) || !answers.length ||
+        answers.some(answer => !answer || typeof answer.field !== 'string' ||
+          !(typeof answer.answer === 'string' ||
+            (Array.isArray(answer.answer) && answer.answer.every(value => typeof value === 'string'))))) {
+      return null;
+    }
+    return {
+      title: match[1],
+      answers: answers.map((answer, index) => ({
+        id: 'legacy-' + index,
+        label: answer.field,
+        type: Array.isArray(answer.answer) ? 'multiple_choice' : 'text',
+        value: answer.answer
+      }))
+    };
+  } catch {
+    return null;
+  }
+}
+function copilotMessage(role, text, timestamp, files, interaction) {
   const at = timestamp || Date.now();
   ensureCopilotDateSeparator(at);
   const row = h('div', 'copilot-message ' + role);
@@ -1381,6 +1554,7 @@ function copilotMessage(role, text, timestamp, files) {
   attachCopilotMessageActions(row, typeof text === 'string' ? text : '');
   $('#copilotMessages').append(row);
   if (role === 'assistant') renderCopilotAssistantResponse(body, text || '', true);
+  else if (role === 'user' && interaction) renderCopilotInteractionMessage(body, interaction);
   else renderCopilotUserMessage(body, text || '');
   copilotScroll();
   return body;
@@ -1626,7 +1800,10 @@ function renderCopilotHistory(chat) {
         body.closest('.copilot-message').dataset.turnId = item.message.turnId;
         appendCopilotMarkdown(body, item.message.content || '');
       } else {
-        const body = copilotMessage(item.message.role, item.message.content, item.message.at, item.message.files);
+        const interaction = item.message.interaction ||
+          (item.message.role === 'user' ? parseLegacyInteractionMessage(item.message.content) : null);
+        const body = copilotMessage(item.message.role, item.message.content, item.message.at,
+          item.message.files, interaction);
         if (item.message.role === 'assistant' && item.message.turnId) {
           body.closest('.copilot-message').dataset.turnId = item.message.turnId;
         }
@@ -1666,6 +1843,10 @@ function renderCopilotHistory(chat) {
       const card = [...box.querySelectorAll('.copilot-visualization')]
         .find(element => element.dataset.visualizationId === a.visualizationId);
       if (card) updateCopilotQuizResult(card, a.result);
+    } else if (a.kind === 'visualization_interaction_result') {
+      const card = [...box.querySelectorAll('.copilot-visualization')]
+        .find(element => element.dataset.visualizationId === a.visualizationId);
+      if (card) updateCopilotInteractionResult(card, a.result || {});
     } else if (a.kind === 'command') {
       const label = a.running ? 'Berjalan' : (a.error ? 'Gagal' : (a.signal ? 'Dihentikan' : (a.code === 0 ? 'Selesai' : 'Kode ' + a.code)));
       const node = copilotCommandActivity(a.id, label, a.command, a.cwd);
@@ -1690,19 +1871,180 @@ function renderCopilotHistory(chat) {
 function renderCopilotChats() {
   const list = $('#copilotChatList');
   list.replaceChildren();
+  for (const id of CP.selectedChatIds) {
+    if (!CP.chats.some(chat => chat.id === id)) CP.selectedChatIds.delete(id);
+  }
   if (!CP.chats.length) {
     list.append(h('div', 'copilot-empty small', 'Belum ada chat.'));
+    updateCopilotChatSelectionUI();
     return;
   }
   CP.chats.forEach(chat => {
     const item = h('button', 'copilot-chat-item' + (chat.id === CP.active ? ' active' : ''));
     item.type = 'button';
+    item.dataset.chatId = chat.id;
+    const selected = CP.selectedChatIds.has(chat.id);
+    item.classList.toggle('selected', selected);
+    item.setAttribute('aria-pressed', String(selected));
+    const selectedIcon = h('span', 'ms copilot-chat-selected-icon', 'check_circle');
+    selectedIcon.setAttribute('aria-hidden', 'true');
+    item.append(selectedIcon);
     item.append(h('strong', null, chat.title || 'Chat baru'));
     if (chat.directory) item.append(h('small', null, chat.directory));
     item.append(h('small', null, fmtDate(chat.updatedAt) + (chat.running ? ' • berjalan' : '')));
-    item.onclick = () => loadCopilotChat(chat.id);
+    item.addEventListener('pointerdown', event => {
+      if (CP.chatSelectionMode || event.isPrimary === false || event.button !== 0) return;
+      clearTimeout(CP.chatPressTimer);
+      CP.chatPressStart = { id: chat.id, x: event.clientX, y: event.clientY };
+      const pointerId = event.pointerId;
+      const finishPointer = pointerEvent => {
+        if (pointerEvent.pointerId !== pointerId) return;
+        document.removeEventListener('pointerup', finishPointer);
+        document.removeEventListener('pointercancel', finishPointer);
+        cancelLongPress(pointerEvent);
+      };
+      document.addEventListener('pointerup', finishPointer);
+      document.addEventListener('pointercancel', finishPointer);
+      CP.chatPressTimer = setTimeout(() => {
+        CP.chatPressTimer = null;
+        CP.chatPressStart = null;
+        CP.suppressChatClickId = chat.id;
+        selectCopilotChat(chat.id, item);
+      }, 500);
+    });
+    item.addEventListener('pointermove', event => {
+      if (!CP.chatPressStart || CP.chatPressStart.id !== chat.id) return;
+      if (Math.hypot(event.clientX - CP.chatPressStart.x, event.clientY - CP.chatPressStart.y) > 12) {
+        clearTimeout(CP.chatPressTimer);
+        CP.chatPressTimer = null;
+        CP.chatPressStart = null;
+      }
+    });
+    const cancelLongPress = event => {
+      clearTimeout(CP.chatPressTimer);
+      CP.chatPressTimer = null;
+      CP.chatPressStart = null;
+      if (event.type === 'pointercancel' && CP.suppressChatClickId === chat.id) {
+        CP.suppressChatClickId = null;
+      } else if (event.type === 'pointerup' && CP.suppressChatClickId === chat.id) {
+        clearTimeout(CP.chatClickSuppressTimer);
+        CP.chatClickSuppressTimer = setTimeout(() => {
+          CP.suppressChatClickId = null;
+          CP.chatClickSuppressTimer = null;
+        }, 0);
+      }
+    };
+    item.onclick = event => {
+      if (CP.suppressChatClickId === chat.id) {
+        event.preventDefault();
+        CP.suppressChatClickId = null;
+        clearTimeout(CP.chatClickSuppressTimer);
+        CP.chatClickSuppressTimer = null;
+        return;
+      }
+      if (CP.chatSelectionMode) toggleCopilotChatSelection(chat.id, item);
+      else loadCopilotChat(chat.id);
+    };
     list.append(item);
   });
+  updateCopilotChatSelectionUI();
+}
+function updateCopilotChatSelectionUI() {
+  const selecting = CP.chatSelectionMode;
+  $('#copilotHomeActions').classList.toggle('hidden', selecting);
+  $('#copilotChatSelectionToolbar').classList.toggle('hidden', !selecting);
+  $('#copilotChatSelectionCount').textContent = CP.selectedChatIds.size + ' dipilih';
+  $('#copilotChatSelectAll').disabled = CP.bulkDeletingChats ||
+    !CP.chats.length || CP.selectedChatIds.size === CP.chats.length;
+  $('#copilotChatSelectionDelete').disabled = CP.bulkDeletingChats || !CP.selectedChatIds.size;
+  $('#copilotChatSelectionCancel').disabled = CP.bulkDeletingChats;
+}
+function syncCopilotChatItemSelection(item, chatId) {
+  const selected = CP.selectedChatIds.has(chatId);
+  item.classList.toggle('selected', selected);
+  item.setAttribute('aria-pressed', String(selected));
+}
+function selectCopilotChat(chatId, item) {
+  CP.chatSelectionMode = true;
+  CP.selectedChatIds.add(chatId);
+  syncCopilotChatItemSelection(item, chatId);
+  updateCopilotChatSelectionUI();
+}
+function toggleCopilotChatSelection(chatId, item) {
+  if (CP.bulkDeletingChats) return;
+  if (CP.selectedChatIds.has(chatId)) CP.selectedChatIds.delete(chatId);
+  else CP.selectedChatIds.add(chatId);
+  syncCopilotChatItemSelection(item, chatId);
+  updateCopilotChatSelectionUI();
+}
+function cancelCopilotChatSelection() {
+  if (CP.bulkDeletingChats) return;
+  clearTimeout(CP.chatPressTimer);
+  clearTimeout(CP.chatClickSuppressTimer);
+  CP.chatPressTimer = null;
+  CP.chatPressStart = null;
+  CP.chatClickSuppressTimer = null;
+  CP.suppressChatClickId = null;
+  CP.chatSelectionMode = false;
+  CP.selectedChatIds.clear();
+  renderCopilotChats();
+}
+function selectAllCopilotChats() {
+  CP.chats.forEach(chat => CP.selectedChatIds.add(chat.id));
+  renderCopilotChats();
+}
+async function deleteSelectedCopilotChats() {
+  const selectedIds = [...CP.selectedChatIds];
+  if (!selectedIds.length || CP.bulkDeletingChats) return;
+  const runningCount = selectedIds.filter(id => CP.chats.find(chat => chat.id === id)?.running).length;
+  const warning = runningCount
+    ? ' ' + runningCount + ' chat yang sedang berjalan akan dilewati.'
+    : '';
+  if (!(await confirmD(
+    'Hapus ' + selectedIds.length + ' chat?',
+    'Riwayat chat dan aktivitasnya akan dihapus.' + warning,
+    'Hapus',
+    true
+  ))) return;
+
+  CP.bulkDeletingChats = true;
+  updateCopilotChatSelectionUI();
+  const deletedIds = [];
+  const failures = [];
+  for (const id of selectedIds) {
+    const chat = CP.chats.find(item => item.id === id);
+    if (!chat || chat.running) continue;
+    try {
+      await api('DELETE', '/copilot/chats/' + encodeURIComponent(id));
+      deletedIds.push(id);
+    } catch (error) {
+      failures.push({ title: chat.title || 'Chat', message: error.message || 'gagal dihapus' });
+    }
+  }
+
+  if (deletedIds.includes(CP.active)) setActiveCopilotChat(null);
+  CP.selectedChatIds.clear();
+  CP.chatSelectionMode = false;
+  CP.chats = CP.chats.filter(chat => !deletedIds.includes(chat.id));
+  try {
+    const data = await api('GET', '/copilot/chats');
+    CP.chats = data.chats || [];
+    if (CP.active && !CP.chats.some(chat => chat.id === CP.active)) setActiveCopilotChat(null);
+  } catch (error) {
+    failures.push({ title: 'Daftar chat', message: error.message || 'gagal diperbarui' });
+  }
+  CP.bulkDeletingChats = false;
+  renderCopilotChats();
+  updateCopilotControls();
+
+  const skippedCount = runningCount;
+  if (failures.length) {
+    const detail = failures[0].title + ': ' + failures[0].message;
+    toast(deletedIds.length + ' chat dihapus, ' + failures.length + ' gagal. ' + detail, 'err');
+  } else {
+    toast(deletedIds.length + ' chat dihapus' +
+      (skippedCount ? ', ' + skippedCount + ' chat berjalan dilewati' : ''));
+  }
 }
 function updateCopilotControls() {
   const chat = CP.chats.find(x => x.id === CP.active);
@@ -2148,6 +2490,10 @@ function handleCopilotEvent(event) {
     const card = [...$('#copilotMessages').querySelectorAll('.copilot-visualization')]
       .find(element => element.dataset.visualizationId === data.visualizationId);
     if (card) updateCopilotQuizResult(card, data.result || {});
+  } else if (event.type === 'visualization_interaction_result') {
+    const card = [...$('#copilotMessages').querySelectorAll('.copilot-visualization')]
+      .find(element => element.dataset.visualizationId === data.visualizationId);
+    if (card) updateCopilotInteractionResult(card, data.result || {});
   } else if (event.type === 'web_sources') {
     if (data.id && CP.webSearches.has(data.id)) return;
     if (data.id) CP.webSearches.add(data.id);

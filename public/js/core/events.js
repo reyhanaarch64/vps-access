@@ -57,6 +57,9 @@ function wire() {
   $('#tabPackages').onclick = () => setView('packages');
   $('#tabCopilot').onclick = () => setView('copilot');
   $('#copilotNew').onclick = newCopilotChat;
+  $('#copilotChatSelectAll').onclick = selectAllCopilotChats;
+  $('#copilotChatSelectionDelete').onclick = deleteSelectedCopilotChats;
+  $('#copilotChatSelectionCancel').onclick = cancelCopilotChatSelection;
   $('#copilotLogin').onclick = startCopilotLogin;
   $('#copilotLoginCopy').onclick = () => copyText($('#copilotLoginCode').textContent)
     .then(() => toast('Kode verifikasi disalin'), () => toast('Gagal menyalin kode', 'err'));

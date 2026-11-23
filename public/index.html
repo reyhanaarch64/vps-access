@@ -29,7 +29,7 @@
 <link rel="stylesheet" href="/css/terminal/terminal.css">
 <link rel="stylesheet" href="/css/processes/processes.css">
 <link rel="stylesheet" href="/css/files/search-filters.css">
-<link rel="stylesheet" href="/css/copilot/copilot.css?v=20261122-1308">
+<link rel="stylesheet" href="/css/copilot/copilot.css?v=20261123-0946">
 </head>
 <body data-host="{{HOSTNAME}}">
 <div id="bar" class="loadbar hidden"></div>
@@ -145,9 +145,15 @@
         <button id="copilotTabMenuButton" class="term-action hidden" type="button" title="Pindah tab" aria-label="Pindah tab" aria-expanded="false">
           <span class="ms">menu</span>
         </button>
-        <div class="copilot-home-actions">
+        <div id="copilotHomeActions" class="copilot-home-actions">
           <button id="copilotHomeSettings" class="term-action" type="button" title="Pengaturan Copilot" aria-label="Pengaturan Copilot"><span class="ms">settings</span></button>
           <button id="copilotNew" class="term-action" type="button" title="Chat baru" aria-label="Chat baru"><span class="ms">add</span></button>
+        </div>
+        <div id="copilotChatSelectionToolbar" class="copilot-chat-selection-toolbar hidden">
+          <strong id="copilotChatSelectionCount" aria-live="polite">0 dipilih</strong>
+          <button id="copilotChatSelectAll" class="term-action" type="button" title="Pilih semua chat" aria-label="Pilih semua chat"><span class="ms">done_all</span></button>
+          <button id="copilotChatSelectionDelete" class="term-action" type="button" title="Hapus chat terpilih" aria-label="Hapus chat terpilih"><span class="ms">delete</span></button>
+          <button id="copilotChatSelectionCancel" class="term-action" type="button" title="Batalkan pilihan" aria-label="Batalkan pilihan"><span class="ms">close</span></button>
         </div>
       </div>
       <div id="copilotAuth" class="copilot-auth">
@@ -294,7 +300,7 @@
 <script defer src="/js/copilot/mermaid-loader.js"></script>
 <script defer src="/js/copilot/html-renderer.js?v=20261122-0129"></script>
 <script defer src="/js/copilot/file-cache.js"></script>
-<script defer src="/js/copilot/copilot.js?v=20261122-1308"></script>
+<script defer src="/js/copilot/copilot.js?v=20261123-0946"></script>
 <script defer src="/js/processes/processes.js"></script>
 <script defer src="/js/core/events.js?v=20261122-1210"></script>
 <script defer src="/js/files/types.js"></script>

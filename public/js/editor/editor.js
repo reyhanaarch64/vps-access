@@ -88,8 +88,10 @@ async function openEditor(name, copilotChatId) {
   let wrapOn = LS.get('vpsacc_wrap', '0') === '1';
   let ed;
   if (window.CodeMirror) {
+    const nativeTouchEditing = window.matchMedia('(pointer: coarse)').matches;
     const cm = window.CodeMirror(wrap, {
       value: d.content, mode: modeFor(name, d.content), theme: 'ios', lineNumbers: true, lineWrapping: wrapOn,
+      inputStyle: nativeTouchEditing ? 'contenteditable' : 'textarea',
       tabSize: 2, indentUnit: 2, indentWithTabs: false, matchBrackets: true, autoCloseBrackets: true, styleActiveLine: true,
       extraKeys: {
         Tab: c => (c.somethingSelected() ? c.indentSelection('add') : c.execCommand('insertSoftTab')),

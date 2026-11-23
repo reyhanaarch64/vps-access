@@ -196,6 +196,53 @@ test('normalizes inline font icons, motion, pie charts, batch essay quizzes, and
   }), /jawaban quiz/);
 });
 
+test('normalizes interactive forms with bounded fields and built-in actions', () => {
+  const form = normalizeVisualization({
+    title: 'Architecture decision',
+    elements: [{
+      type: 'form',
+      id: 'decision',
+      title: 'Database',
+      description: 'Pilih database dan jelaskan alasannya.',
+      fields: [
+        {
+          id: 'engine',
+          type: 'single_choice',
+          label: 'Database',
+          options: [{ id: 'pg', label: 'PostgreSQL' }, { id: 'sqlite', label: 'SQLite' }]
+        },
+        {
+          id: 'features',
+          type: 'multiple_choice',
+          label: 'Fitur yang dibutuhkan',
+          required: false,
+          options: [{ id: 'fts', label: 'Full-text search' }, { id: 'json', label: 'JSON' }]
+        },
+        { id: 'reason', type: 'textarea', label: 'Alasan', required: false, maxLength: 500 }
+      ],
+      buttons: [
+        { id: 'send', label: 'Kirim ke chat', action: 'send_to_chat' },
+        { id: 'save', label: 'Simpan saja', action: 'save_to_index' },
+        { id: 'reset', label: 'Reset', action: 'reset' }
+      ]
+    }]
+  });
+  assert.deepEqual(form.elements[0].fields.map(field => field.type),
+    ['single_choice', 'multiple_choice', 'textarea']);
+  assert.equal(form.elements[0].fields[1].required, false);
+  assert.equal(form.elements[0].fields[2].maxLength, 500);
+  assert.equal(form.elements[0].buttons[1].action, 'save_to_index');
+  assert.throws(() => normalizeVisualization({
+    title: 'Invalid interaction',
+    elements: [{
+      type: 'form',
+      id: 'decision',
+      fields: [{ id: 'answer', type: 'text', label: 'Answer' }],
+      buttons: [{ id: 'run', label: 'Run code', action: 'run_javascript' }]
+    }]
+  }), /aksi tombol form/);
+});
+
 test('normalizes bounded Mermaid diagrams for inline visualization rendering', () => {
   const code = 'flowchart TD\n  A[Start] --> B[Done]';
   const result = normalizeVisualization({
@@ -377,6 +424,9 @@ test('render_visualization emits and persists a bounded native component spec', 
   });
   const tool = copilotTools(chat).find(item => item.name === 'render_visualization');
   assert.ok(tool);
+  const elementTypes = tool.parameters.properties.elements.items.properties.type.enum;
+  assert.ok(elementTypes.includes('form'));
+  assert.ok(!elementTypes.includes('quiz'));
 
   const output = await tool.handler(sampleVisualization, { toolCallId: 'viz-1' });
   assert.deepEqual(JSON.parse(output), { rendered: true });
