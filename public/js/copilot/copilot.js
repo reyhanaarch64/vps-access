@@ -2420,6 +2420,11 @@ function handleCopilotEvent(event) {
     CP.assistantSegment = null;
     copilotTyping();
     if (data.turnId) CP.assistantNode.closest('.copilot-message').dataset.turnId = data.turnId;
+  } else if (event.type === 'title_updated') {
+    const chat = CP.chats.find(item => item.id === CP.active);
+    if (chat && typeof data.title === 'string') chat.title = data.title;
+    updateCopilotControls();
+    renderCopilotChats();
   } else if (event.type === 'assistant_delta') {
     if (data.messageId && CP.assistantMessageIds.has(data.messageId)) return;
     if (!CP.assistantNode) CP.assistantNode = copilotMessage('assistant', '', event.at || Date.now());

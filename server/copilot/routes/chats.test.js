@@ -71,6 +71,7 @@ test('message sends attach images and documents but only reference stored videos
   const chat = {
     id: 'a'.repeat(24),
     title: 'Chat baru',
+    titleSet: false,
     messages: [],
     activities: [],
     running: false
@@ -96,6 +97,8 @@ test('message sends attach images and documents but only reference stored videos
   }, response);
 
   assert.equal(response.statusCode, 202);
+  assert.equal(chat.title, 'Chat baru');
+  assert.match(sent[0].prompt, /Before responding to the user or using any other tool, call set_title exactly once/);
   assert.deepEqual(sent[0].attachments, [{
     type: 'file', path: '/copilot/files/images/photo.png', displayName: 'photo.png'
   }]);
@@ -106,7 +109,7 @@ test('message sends attach images and documents but only reference stored videos
 
 test('a stopped response is included as incomplete context in the next user prompt', async () => {
   const chat = {
-    id: 's'.repeat(24), title: 'Chat baru', messages: [], activities: [], running: false,
+    id: 's'.repeat(24), title: 'Previous title', titleSet: true, messages: [], activities: [], running: false,
     pendingUserStopContext: { at: Date.now(), turnId: 'stopped-turn' }
   };
   let prompt;
@@ -121,6 +124,7 @@ test('a stopped response is included as incomplete context in the next user prom
   assert.equal(response.statusCode, 202);
   assert.match(prompt, /The user stopped your previous response before it was complete/);
   assert.match(prompt, /Its last text is partial, not a completed answer/);
+  assert.doesNotMatch(prompt, /panel_new_chat_title/);
   assert.equal(chat.pendingUserStopContext, null);
 });
 

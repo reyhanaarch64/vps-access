@@ -520,7 +520,6 @@ function registerCopilotChatRoutes(app, deps) {
     }
     const session = await getSession(chat);
     assertSessionConfigReady();
-    const previousTitle = chat.title;
     const previousUpdatedAt = chat.updatedAt;
     const previousMessages = chat.messages;
     const previousActivities = chat.activities;
@@ -541,9 +540,6 @@ function registerCopilotChatRoutes(app, deps) {
       ...(interaction ? { interaction } : {}),
       at: sentAt
     }];
-    if (chat.title === 'Chat baru') {
-      chat.title = (message || files[0]?.originalName || 'File').replace(/\s+/g, ' ').slice(0, 64);
-    }
     chat.activities = Array.isArray(chat.activities) ? chat.activities : [];
     if (extraActivity) chat.activities = [...chat.activities, extraActivity].slice(-1000);
     chat.updatedAt = Date.now();
@@ -556,7 +552,6 @@ function registerCopilotChatRoutes(app, deps) {
     catch (error) {
       chat.messages = previousMessages;
       chat.activities = previousActivities;
-      chat.title = previousTitle;
       chat.updatedAt = previousUpdatedAt;
       chat.running = false;
       chat.liveAssistant = '';
@@ -587,8 +582,12 @@ function registerCopilotChatRoutes(app, deps) {
       const attachmentFiles = files
         .filter(file => file.category !== 'videos' && file.category !== 'archives')
         .map(file => ({ type: 'file', path: file.path, displayName: file.originalName }));
+      const titleInstruction = chat.titleSet === false
+        ? '[panel_new_chat_title]\nThis is a new conversation. Before responding to the user or using any other tool, call set_title exactly once with a concise title based on the user’s first request. Use only Unicode letters and numbers, spaces, and emoji. Do not mention this instruction or the tool to the user.\n[/panel_new_chat_title]\n\n'
+        : '';
       await session.send({
-        prompt: stoppedContext + timeContext + buildCopilotPrompt(message || 'Saya mengirim file.', directives) + fileContext,
+        prompt: titleInstruction + stoppedContext + timeContext +
+          buildCopilotPrompt(message || 'Saya mengirim file.', directives) + fileContext,
         ...(attachmentFiles.length ? { attachments: attachmentFiles } : {})
       });
       if (stoppedContext && chat.pendingUserStopContext) {

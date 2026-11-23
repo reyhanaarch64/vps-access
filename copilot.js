@@ -142,9 +142,14 @@ function createCopilotApi(app, {
   store.settings = normalizeSettings(store.settings);
   store.mcpServers = normalizeMcpServers(store.mcpServers);
   let recoveredCommand = false;
+  let recoveredTitleState = false;
   for (const chat of store.chats) {
     chat.messages = Array.isArray(chat.messages) ? chat.messages : [];
     chat.activities = Array.isArray(chat.activities) ? chat.activities : [];
+    if (typeof chat.titleSet !== 'boolean') {
+      chat.titleSet = chat.title !== 'Chat baru' || chat.messages.length > 0;
+      recoveredTitleState = true;
+    }
     for (const activity of chat.activities) {
       if (activity.kind === 'command' && activity.running) {
         activity.running = false;
@@ -162,12 +167,14 @@ function createCopilotApi(app, {
     chat.eventBytes = 0;
     chat.liveAssistant = '';
   }
-  if (recoveredCommand) saveStore();
+  if (recoveredCommand || recoveredTitleState) saveStore();
 
   let client = null;
   let clientPromise = null;
   let clientRefreshPromise = null;
   const sessions = new Map();
+  const sessionsWithTitleTool = new WeakSet();
+  const retiringTitleToolSessions = new WeakSet();
   const approvals = new Map();
   const editorJobs = new Map();
   let loginJob = null;
@@ -467,9 +474,23 @@ function createCopilotApi(app, {
     };
   }
 
-  function attachSession(chat, session) {
+  function attachSession(chat, session, hasTitleTool) {
     sessions.set(chat.id, session);
+    if (hasTitleTool) sessionsWithTitleTool.add(session);
     const toolCalls = new Map();
+    const retireTitleToolSession = async () => {
+      if (!chat.titleSet || !sessionsWithTitleTool.has(session)) return;
+      sessionsWithTitleTool.delete(session);
+      retiringTitleToolSessions.add(session);
+      if (sessions.get(chat.id) === session) sessions.delete(chat.id);
+      try { await session.disconnect(); }
+      catch (error) {
+        console.error('[copilot] gagal menutup sesi setelah penetapan judul', error);
+        emit(chat, 'storage_error', {
+          message: 'judul sudah disimpan, tetapi sesi Copilot lama gagal ditutup; sesi berikutnya akan dibuat ulang.'
+        });
+      }
+    };
     session.on('assistant.message_delta', event => {
       const data = event.data || {};
       const text = data.deltaContent;
@@ -599,7 +620,9 @@ function createCopilotApi(app, {
         emit(chat, 'storage_error', { message: 'Status koneksi MCP gagal disimpan.' });
       }
     });
-    session.on('session.idle', () => {
+    session.on('session.idle', async () => {
+      if (retiringTitleToolSessions.has(session)) return;
+      await retireTitleToolSession();
       const interrupted = persistInterruptedResponse(chat);
       chat.running = false;
       chat.editorTurn = false;
@@ -615,7 +638,9 @@ function createCopilotApi(app, {
       if (interrupted) emit(chat, 'assistant_interrupted', interrupted);
       emit(chat, 'turn_end', {});
     });
-    session.on('session.error', event => {
+    session.on('session.error', async event => {
+      if (retiringTitleToolSessions.has(session)) return;
+      await retireTitleToolSession();
       const data = event.data || {};
       const interrupted = persistInterruptedResponse(chat);
       chat.running = false;
@@ -644,13 +669,14 @@ function createCopilotApi(app, {
       const copilot = await requireAuthenticatedClient();
       assertSessionConfigReady();
       const tools = copilotTools(chat);
+      const hasTitleTool = tools.some(tool => tool.name === 'set_title');
       let session;
       if (chat.messages.length) {
         session = await copilot.resumeSession(chat.sessionId, sessionConfig(chat, tools));
       } else {
         session = await copilot.createSession(sessionConfig(chat, tools));
       }
-      attachSession(chat, session);
+      attachSession(chat, session, hasTitleTool);
       return session;
     } finally {
       sessionCreations--;
@@ -671,6 +697,7 @@ function createCopilotApi(app, {
       updatedAt: now,
       messages: [],
       activities: [],
+      titleSet: title !== 'Chat baru',
       running: false,
       events: [],
       eventSeq: 0,

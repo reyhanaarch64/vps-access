@@ -14,9 +14,37 @@ const VISUALIZATION_TOOL_TYPES = [...VISUALIZATION_TYPES].filter(type => type !=
 const INTERACTION_ACTIONS = new Set(['send_to_chat', 'save_to_index', 'send_and_save', 'reset']);
 const VISUALIZATION_TONES = new Set(['neutral', 'success', 'warning', 'danger', 'accent']);
 const VISUALIZATION_ANIMATIONS = new Set(['pulse', 'float', 'spin', 'bounce', 'glow', 'shimmer']);
+const MAX_CHAT_TITLE_GRAPHEMES = 64;
+const CHAT_TITLE_TEXT_GRAPHEME = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}]*$/u;
+const CHAT_TITLE_EMOJI_COMPONENT = String.raw`(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F)\uFE0F?(?:\p{Emoji_Modifier})?`;
+const CHAT_TITLE_EMOJI_GRAPHEME = new RegExp(
+  `^(?:${CHAT_TITLE_EMOJI_COMPONENT}(?:\\u200D${CHAT_TITLE_EMOJI_COMPONENT})*|` +
+  `\\p{Regional_Indicator}{2}|[#*0-9]\\uFE0F?\\u20E3)$`,
+  'u'
+);
 
 function jsonSchema(properties, required) {
   return { type: 'object', properties, required, additionalProperties: false };
+}
+
+function normalizeChatTitle(value) {
+  if (typeof value !== 'string' || value.length > 512) {
+    throw new Error('judul chat tidak valid');
+  }
+  const title = value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+  if (!title) throw new Error('judul chat tidak boleh kosong');
+  const graphemes = Array.from(
+    new Intl.Segmenter('id', { granularity: 'grapheme' }).segment(title),
+    item => item.segment
+  );
+  if (graphemes.length > MAX_CHAT_TITLE_GRAPHEMES) {
+    throw new Error('judul chat maksimal 64 karakter');
+  }
+  if (graphemes.some(grapheme => grapheme !== ' ' &&
+      !CHAT_TITLE_TEXT_GRAPHEME.test(grapheme) && !CHAT_TITLE_EMOJI_GRAPHEME.test(grapheme))) {
+    throw new Error('judul chat hanya boleh berisi huruf, angka, spasi, dan emoji');
+  }
+  return title;
 }
 
 function normalizeMcpToolSearch(value) {
@@ -646,6 +674,34 @@ function createCopilotTools(deps) {
       if (chat.editorTurn) throw new Error('Gunakan respons editor; tools tidak tersedia untuk permintaan edit ini.');
     };
     return [
+      ...(chat && chat.titleSet === false ? [
+        defineTool('set_title', {
+          ...base,
+          description: 'Set the title of a new conversation once. Call this as your first tool call on the user’s first request, before any other tool or user-facing response. Use a concise title based on the user’s request. Allow only Unicode letters and numbers, spaces, and emoji; do not use punctuation or other symbols. Do not call this tool again after it succeeds.',
+          parameters: jsonSchema({
+            title: { type: 'string', minLength: 1, maxLength: 512, description: 'A concise conversation title, at most 64 grapheme characters.' }
+          }, ['title']),
+          handler: ({ title }) => {
+            assertToolAvailable();
+            if (chat.titleSet !== false) throw new Error('judul chat sudah ditetapkan dan tidak bisa diubah');
+            const normalizedTitle = normalizeChatTitle(title);
+            const previousTitle = chat.title;
+            const previousUpdatedAt = chat.updatedAt;
+            chat.title = normalizedTitle;
+            chat.titleSet = true;
+            chat.updatedAt = Date.now();
+            try { saveStore(); }
+            catch (error) {
+              chat.title = previousTitle;
+              chat.titleSet = false;
+              chat.updatedAt = previousUpdatedAt;
+              throw error;
+            }
+            emit(chat, 'title_updated', { title: normalizedTitle });
+            return JSON.stringify({ title: normalizedTitle, set: true });
+          }
+        })
+      ] : []),
       defineTool('list_files', {
         ...base,
         description: 'List files in a directory inside the configured scope.',
@@ -1086,6 +1142,7 @@ function createCopilotTools(deps) {
 module.exports = {
   createCopilotTools,
   getQuizQuestions,
+  normalizeChatTitle,
   normalizeVisualization,
   publicVisualizationSpec,
   searchMcpTools

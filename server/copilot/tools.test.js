@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createCopilotTools, normalizeVisualization, searchMcpTools } = require('./tools');
+const { createCopilotTools, normalizeChatTitle, normalizeVisualization, searchMcpTools } = require('./tools');
 
 const sampleVisualization = {
   title: 'VPS Monitor',
@@ -15,6 +15,52 @@ const sampleVisualization = {
     { type: 'range', label: 'CPU usage', value: 42, min: 0, max: 100, step: 1, unit: '%', target: 'cpu' }
   ]
 };
+
+test('chat titles allow Unicode words, spaces, and emoji but reject punctuation and long titles', () => {
+  assert.equal(normalizeChatTitle('  API   Design 🚀 '), 'API Design 🚀');
+  assert.equal(normalizeChatTitle('Kotlin ٢ 👨‍👩‍👧‍👦'), 'Kotlin ٢ 👨‍👩‍👧‍👦');
+  assert.equal(normalizeChatTitle('Region 🇮🇩 1️⃣'), 'Region 🇮🇩 1️⃣');
+  assert.equal(normalizeChatTitle('Copyright ©️'), 'Copyright ©️');
+  assert.throws(() => normalizeChatTitle('API: Design'), /huruf, angka, spasi, dan emoji/);
+  assert.throws(() => normalizeChatTitle('Copyright ©'), /huruf, angka, spasi, dan emoji/);
+  assert.throws(() => normalizeChatTitle('a'.repeat(65)), /maksimal 64/);
+});
+
+test('set_title persists a new title once and is omitted after it is set', () => {
+  const saved = [];
+  const events = [];
+  const chat = { title: 'Chat baru', titleSet: false, updatedAt: 1 };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore: () => saved.push(chat.title), emit: (...args) => events.push(args)
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'set_title');
+  assert.ok(tool);
+  assert.deepEqual(JSON.parse(tool.handler({ title: 'API  Design 🚀' })), {
+    title: 'API Design 🚀',
+    set: true
+  });
+  assert.equal(chat.title, 'API Design 🚀');
+  assert.equal(chat.titleSet, true);
+  assert.deepEqual(saved, ['API Design 🚀']);
+  assert.equal(events[0][1], 'title_updated');
+  assert.equal(copilotTools(chat).some(item => item.name === 'set_title'), false);
+  assert.throws(() => tool.handler({ title: 'Another title' }), /sudah ditetapkan/);
+  assert.equal(saved.length, 1);
+});
+
+test('set_title rolls back its state when the title cannot be persisted', () => {
+  const chat = { title: 'Chat baru', titleSet: false, updatedAt: 1 };
+  const { copilotTools } = createCopilotTools({
+    SAFE_COMMANDS: {}, MAX_COMMAND: 2000, files: {}, runCommand() {}, guard() {},
+    store: {}, saveStore() { throw new Error('disk penuh'); }, emit() {}
+  });
+  const tool = copilotTools(chat).find(item => item.name === 'set_title');
+  assert.throws(() => tool.handler({ title: 'API Design 🚀' }), /disk penuh/);
+  assert.equal(chat.title, 'Chat baru');
+  assert.equal(chat.titleSet, false);
+  assert.equal(chat.updatedAt, 1);
+});
 
 test('finds MCP tools by approximate name across connectors and can restrict the search', () => {
   const servers = [
