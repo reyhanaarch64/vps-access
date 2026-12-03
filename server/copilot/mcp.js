@@ -34,6 +34,10 @@ function validateMcpServer(input, HttpError) {
     invalid(HttpError, 'URL MCP harus HTTP/HTTPS, tanpa kredensial/query, dan berakhir dengan /mcp');
   }
   const headers = input.headers === undefined ? {} : input.headers;
+  const authType = input.authType === undefined ? 'headers' : input.authType;
+  if (!['headers', 'oauth'].includes(authType)) {
+    invalid(HttpError, 'metode autentikasi MCP tidak valid');
+  }
   if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
     invalid(HttpError, 'header MCP harus berupa object JSON');
   }
@@ -60,7 +64,7 @@ function validateMcpServer(input, HttpError) {
     totalHeaderBytes += Buffer.byteLength(key) + Buffer.byteLength(value);
   }
   if (totalHeaderBytes > 16 * 1024) invalid(HttpError, 'total header MCP terlalu besar');
-  return { name, url: url.toString(), headers: normalizedHeaders };
+  return { name, url: url.toString(), headers: normalizedHeaders, authType };
 }
 
 function normalizeMcpServers(value) {
@@ -82,6 +86,7 @@ function normalizeMcpServers(value) {
     return {
       ...normalized,
       tools,
+      authType: normalized.authType,
       status: typeof server.status === 'string' ? server.status.slice(0, 32) : 'unknown',
       lastError: typeof server.lastError === 'string' ? server.lastError.slice(0, 1000) : ''
     };
@@ -93,6 +98,7 @@ function publicMcpServer(server) {
     name: server.name,
     url: server.url,
     headerNames: Object.keys(server.headers),
+    authType: server.authType || 'headers',
     tools: server.tools.map(tool => ({
       name: tool.name,
       description: tool.description,
@@ -111,6 +117,19 @@ function toSdkConfig(server) {
     headers: server.headers,
     timeout: MCP_CONNECT_TIMEOUT_MS
   };
+}
+
+async function createMcpOAuthSession(copilot, server) {
+  const sessionId = 'vpsacc-mcp-oauth-' + crypto.randomBytes(16).toString('hex');
+  const session = await copilot.createSession({
+    sessionId,
+    model: 'auto',
+    mcpServers: { [server.name]: toSdkConfig(server) },
+    availableTools: ['mcp:*'],
+    permissionMode: 'manual',
+    mcpOAuthTokenStorage: 'persistent'
+  });
+  return { session, sessionId };
 }
 
 function sanitizeMcpArgs(args, headers) {
@@ -252,7 +271,8 @@ async function discoverMcpTools(copilot, server) {
       model: 'auto',
       mcpServers: { [server.name]: toSdkConfig(server) },
       availableTools: ['mcp:*'],
-      permissionMode: 'manual'
+      permissionMode: 'manual',
+      mcpOAuthTokenStorage: 'persistent'
     });
     await session.rpc.tools.initializeAndValidate();
     const result = await session.rpc.mcp.listTools({ serverName: server.name });
@@ -280,13 +300,31 @@ function redactMcpError(error, headers) {
   return message.slice(0, 1000);
 }
 
+function redactMcpOAuthError(error, headers) {
+  let message = redactMcpError(error, headers);
+  message = message.replace(/https?:\/\/[^\s"'<>]+/gi, value => {
+    try {
+      const url = new URL(value);
+      return url.origin + url.pathname + (url.search ? '?[parameter disamarkan]' : '');
+    } catch {
+      return '[url OAuth disamarkan]';
+    }
+  });
+  return message.replace(
+    /(["']?(?:code|state|access_token|refresh_token|id_token|client_secret)["']?\s*[:=]\s*["']?)[^&\s,"'}]+/gi,
+    '$1[disamarkan]'
+  ).slice(0, 1000);
+}
+
 module.exports = {
   MAX_MCP_SERVERS,
+  createMcpOAuthSession,
   createMcpPermissionHandler,
   discoverMcpTools,
   normalizeMcpServers,
   publicMcpServer,
   redactMcpError,
+  redactMcpOAuthError,
   sanitizeMcpArgs,
   toSdkConfig,
   validateMcpServer

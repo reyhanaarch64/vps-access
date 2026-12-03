@@ -465,6 +465,7 @@ function createCopilotApi(app, {
         ].join('\n')
       },
       tools,
+      mcpOAuthTokenStorage: 'persistent',
       availableTools: hasMcpServers ? ['custom:*', 'mcp:*'] : ['custom:*'],
       ...(hasMcpServers ? {
         mcpServers,
@@ -733,7 +734,7 @@ function createCopilotApi(app, {
   registerCopilotChatRoutes(app, {
     wrap, HttpError, guard: copilotGuard, MAX_PROMPT, MAX_FILE, path, fsp, store, createChatRecord,
     getChat, approvals, getClient, sessions, saveStore, emit, getSession, crypto,
-    assertSessionConfigReady, indexDatabase, mediaStore, fileStore, tickets, TICKET_MS
+    assertSessionConfigReady, indexDatabase, mediaStore, fileStore, tickets, TICKET_MS, scope
   });
   registerLegacyEditorRoutes(app, {
     wrap, HttpError, guard: copilotGuard, MAX_FILE, EDITOR_JOB_TTL, editorJobs, crypto, path,

@@ -5,6 +5,7 @@ const { getQuizQuestions, publicVisualizationSpec } = require('../tools');
 const { MAX_MEDIA_BYTES, mediaTypeForPath } = require('../media-store');
 const Busboy = require('busboy');
 const fs = require('node:fs');
+const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 function formatDuration(milliseconds) {
@@ -114,9 +115,74 @@ function interactionPrompt(form, answers) {
 function registerCopilotChatRoutes(app, deps) {
   const { wrap, HttpError, guard, MAX_PROMPT, MAX_FILE, path, fsp, store, createChatRecord,
     getChat, approvals, getClient, sessions, saveStore, emit, getSession, crypto,
-    assertSessionConfigReady, indexDatabase, mediaStore, fileStore, tickets, TICKET_MS } = deps;
+    assertSessionConfigReady, indexDatabase, mediaStore, fileStore, tickets, TICKET_MS, scope } = deps;
   const maxInlineMediaBytes = MAX_MEDIA_BYTES;
   const mediaTicketMs = 60 * 60 * 1000;
+  app.get('/api/copilot/file-suggestions', wrap(async (req, res) => {
+    if (!fileStore) throw new HttpError(503, 'penyimpanan file Copilot belum tersedia');
+    const query = typeof req.query.q === 'string' ? req.query.q : '';
+    if (query.length > 1024 || /[\0\r\n]/.test(query)) {
+      throw new HttpError(400, 'path pencarian file tidak valid');
+    }
+    const hasTrailingSeparator = query.endsWith(path.sep);
+    const requested = query
+      ? path.resolve(scope, query)
+      : scope;
+    const directoryInput = hasTrailingSeparator || !query ? requested : path.dirname(requested);
+    const prefix = hasTrailingSeparator || !query ? '' : path.basename(requested).toLowerCase();
+    let directory;
+    try { directory = await guard(directoryInput); }
+    catch (error) {
+      if (error.status) throw error;
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        res.json({ items: [], truncated: false });
+        return;
+      }
+      throw error;
+    }
+    const directoryStat = await fsp.stat(directory).catch(error => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+      throw error;
+    });
+    if (!directoryStat || !directoryStat.isDirectory()) {
+      res.json({ items: [], truncated: false });
+      return;
+    }
+    const entries = await fsp.readdir(directory, { withFileTypes: true });
+    const matching = entries
+      .filter(entry => !entry.isSymbolicLink() &&
+        (entry.isDirectory() || entry.isFile()) &&
+        entry.name.toLowerCase().startsWith(prefix))
+      .sort((left, right) => left.name.localeCompare(right.name));
+    const truncated = matching.length > 40;
+    const items = [];
+    for (const entry of matching.slice(0, 40)) {
+      const candidate = path.join(directory, entry.name);
+      let real;
+      try { real = await guard(candidate); }
+      catch (error) {
+        if (error.status || error.code === 'ENOENT' || error.code === 'ENOTDIR') continue;
+        throw error;
+      }
+      const stat = await fsp.stat(real).catch(error => {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+        throw error;
+      });
+      if (!stat || (entry.isDirectory() ? !stat.isDirectory() : !stat.isFile())) continue;
+      const type = entry.isDirectory() ? null : fileStore.getFileType(entry.name);
+      items.push({
+        path: real,
+        name: entry.name,
+        type: entry.isDirectory() ? 'directory' : 'file',
+        category: type ? type.category : null,
+        size: stat.size,
+        modified: stat.mtimeMs,
+        attachable: entry.isDirectory() || !!type && stat.size <= MAX_FILE
+      });
+    }
+    res.json({ items, truncated });
+  }));
+
   app.get('/api/copilot/files', wrap(async (req, res) => {
     const chatId = typeof req.query.chatId === 'string' ? req.query.chatId : undefined;
     if (chatId) getChat(chatId);
@@ -294,7 +360,10 @@ function registerCopilotChatRoutes(app, deps) {
         ...message,
         files: Array.isArray(message.files) ? await Promise.all(message.files.map(async file => {
           const current = fileStore && await fileStore.getPath(file.id);
-          return current ? (fileStore.get(file.id) || { ...file, available: false }) : { ...file, available: false };
+          return {
+            ...(current ? fileStore.get(file.id) || { ...file, available: false } : { ...file, available: false }),
+            ...(file.source === 'mention' ? { source: 'mention' } : {})
+          };
         })) : []
       }))),
       activities: chat.activities.map(activity => activity.kind === 'visualization'
@@ -535,7 +604,8 @@ function registerCopilotChatRoutes(app, deps) {
       content: message,
       files: files.map(file => ({
         id: file.id, originalName: file.originalName, category: file.category,
-        mimeType: file.mimeType, size: file.size, available: file.available
+        mimeType: file.mimeType, size: file.size, available: file.available,
+        ...(file.source === 'mention' ? { source: 'mention' } : {})
       })),
       ...(interaction ? { interaction } : {}),
       at: sentAt
@@ -614,17 +684,109 @@ function registerCopilotChatRoutes(app, deps) {
     const chat = getChat(req.params.id);
     const prompt = req.body && req.body.message;
     const fileIds = req.body && req.body.fileIds !== undefined ? req.body.fileIds : [];
+    const fileMentions = req.body && req.body.fileMentions !== undefined ? req.body.fileMentions : [];
     if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT ||
         !Array.isArray(fileIds) || fileIds.some(id => typeof id !== 'string') ||
         new Set(fileIds).size !== fileIds.length ||
-        (!prompt.trim() && !fileIds.length)) {
+        !Array.isArray(fileMentions) || fileMentions.length > 10 ||
+        fileMentions.some(file => !file || typeof file.path !== 'string' ||
+          !Number.isSafeInteger(file.size) || file.size < 0 ||
+          typeof file.modified !== 'number' || !Number.isFinite(file.modified)) ||
+        (!prompt.trim() && !fileIds.length && !fileMentions.length)) {
       throw new HttpError(400, 'pesan kosong atau terlalu panjang (maks 12000 karakter)');
+    }
+    if (new Set(fileMentions.map(file => file.path)).size !== fileMentions.length) {
+      throw new HttpError(400, 'file yang disebut tidak boleh duplikat');
     }
     const files = [];
     for (const id of fileIds) {
       const file = fileStore && await fileStore.getPath(id);
       if (!file || file.chatId !== chat.id) throw new HttpError(404, 'file tidak ditemukan atau sudah tidak tersedia');
       files.push(file);
+    }
+    if (fileMentions.length && !fileStore) {
+      throw new HttpError(503, 'penyimpanan file Copilot belum tersedia');
+    }
+    const mentionedCategories = { images: 0, videos: 0 };
+    for (const mention of fileMentions) {
+      const type = fileStore && fileStore.getFileType(path.basename(mention.path));
+      if (!type) throw new HttpError(400, 'format file yang disebut tidak didukung');
+      if (type.category === 'images') mentionedCategories.images++;
+      if (type.category === 'videos') mentionedCategories.videos++;
+    }
+    if (files.filter(file => file.category === 'images').length + mentionedCategories.images > 6 ||
+        files.filter(file => file.category === 'videos').length + mentionedCategories.videos > 2) {
+      throw new HttpError(400, 'jumlah gambar atau video dalam satu pesan melebihi batas attachment Copilot');
+    }
+    const importedMentionIds = [];
+    try {
+      for (const mention of fileMentions) {
+        let real;
+        try { real = await guard(mention.path); }
+        catch (error) {
+          if (error.status) throw error;
+          if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+            throw new HttpError(404, 'file yang disebut sudah tidak tersedia');
+          }
+          throw error;
+        }
+        const handle = await fsp.open(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0))
+          .catch(error => {
+            if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+              throw new HttpError(404, 'file yang disebut sudah tidak tersedia');
+            }
+            if (error.code === 'ELOOP') throw new HttpError(400, 'file yang disebut tidak boleh berupa symbolic link');
+            throw error;
+          });
+        let stored;
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile()) throw new HttpError(400, 'path yang disebut bukan file');
+          if (stat.size !== mention.size || Math.abs(stat.mtimeMs - mention.modified) > 1) {
+            throw new HttpError(409, 'file berubah sejak dipilih; pilih ulang sebelum mengirim');
+          }
+          if (stat.size > MAX_FILE) throw new HttpError(413, 'file yang disebut terlalu besar (maks 5 MB)');
+          let bytesRead = 0;
+          const sizeLimit = new Transform({
+            transform(chunk, encoding, callback) {
+              bytesRead += chunk.length;
+              if (bytesRead > MAX_FILE) callback(new HttpError(413, 'file yang disebut terlalu besar (maks 5 MB)'));
+              else callback(null, chunk);
+            }
+          });
+          try {
+            stored = await fileStore.add(
+              chat.id, path.basename(real),
+              handle.createReadStream({ autoClose: false }).pipe(sizeLimit)
+            );
+            importedMentionIds.push(stored.id);
+            const finalStat = await handle.stat();
+            if (finalStat.size !== mention.size || Math.abs(finalStat.mtimeMs - mention.modified) > 1) {
+              throw new HttpError(409, 'file berubah saat disiapkan; pilih ulang sebelum mengirim');
+            }
+          } catch (error) {
+            if (error.status || error.code) throw error;
+            throw new HttpError(400, 'file yang disebut tidak dapat dilampirkan: ' + error.message);
+          }
+        } finally {
+          await handle.close().catch(error => {
+            if (error.code !== 'EBADF') throw error;
+          });
+        }
+        const storedFile = await fileStore.getPath(stored.id);
+        if (!storedFile) throw new HttpError(500, 'file yang disebut gagal disimpan untuk chat');
+        files.push({ ...storedFile, source: 'mention' });
+      }
+    } catch (error) {
+      if (typeof fileStore?.remove === 'function') {
+        for (const id of importedMentionIds) {
+          try { await fileStore.remove(id); }
+          catch (cleanupError) {
+            console.error('[copilot] gagal membersihkan file mention sementara', cleanupError);
+          }
+        }
+      }
+      throw error;
     }
     const message = prompt.trim();
     const timezoneOffset = req.body && Number.isInteger(req.body.timezoneOffset)

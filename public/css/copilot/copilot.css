@@ -217,6 +217,7 @@ textarea.copilot-interaction-text { min-height: 80px; resize: vertical; }
 .copilot-message-attachment { display: flex; align-items: center; gap: 7px; max-width: 100%; padding: 6px 9px; border: 1px solid var(--sep); border-radius: 10px; background: var(--card); color: var(--text); font-size: 11px; }
 .copilot-message-attachment .ms { color: var(--tint); font-size: 16px; }
 .copilot-message-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-file-source-badge { flex: none; padding: 2px 5px; border-radius: 6px; background: color-mix(in srgb, var(--tint) 14%, transparent); color: var(--tint); font-size: 9px; font-weight: 700; }
 .copilot-file-download { flex: none; padding: 3px 6px; border-radius: 6px; color: var(--tint); font-size: 10px; font-weight: 650; }
 .copilot-file-download:disabled { opacity: .5; }
 .copilot-message-attachment-missing { color: var(--sub); font-size: 10px; }
@@ -328,6 +329,7 @@ textarea.copilot-interaction-text { min-height: 80px; resize: vertical; }
 .copilot-pending-file { display: inline-flex; align-items: center; gap: 6px; flex: none; max-width: min(260px, 75vw); padding: 6px 8px; border: 1px solid var(--sep); border-radius: 10px; background: var(--card); color: var(--sub); font-size: 11px; }
 .copilot-pending-file .ms { color: var(--tint); font-size: 16px; }
 .copilot-pending-file-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-pending-file .copilot-file-source-badge { font-size: 9px; }
 .copilot-pending-file-remove { width: 23px; height: 23px; display: inline-flex; align-items: center; justify-content: center; flex: none; padding: 0; border-radius: 50%; color: var(--sub); }
 .copilot-pending-file-remove .ms { color: inherit; font-size: 15px; }
 .copilot-pending-files.uploading { opacity: .65; pointer-events: none; }
@@ -356,9 +358,9 @@ textarea.copilot-interaction-text { min-height: 80px; resize: vertical; }
 .copilot-mcp-add-form { display: grid; gap: 10px; padding: 13px; border: 1px solid var(--sep); border-radius: 15px; background: var(--bg); }
 .copilot-mcp-add-form h3 { margin: 0; font-size: 13px; }
 .copilot-mcp-field { display: grid; gap: 5px; color: var(--sub); font-size: 11px; font-weight: 650; }
-.copilot-mcp-field input, .copilot-mcp-field textarea { width: 100%; min-height: 40px; padding: 9px 11px; border: 1px solid var(--sep); border-radius: 10px; outline: none; background: var(--card); color: var(--text); font: 12px/1.45 var(--mono); }
+.copilot-mcp-field input, .copilot-mcp-field textarea, .copilot-mcp-field select { width: 100%; min-height: 40px; padding: 9px 11px; border: 1px solid var(--sep); border-radius: 10px; outline: none; background: var(--card); color: var(--text); font: 12px/1.45 var(--mono); }
 .copilot-mcp-field textarea { min-height: 72px; resize: vertical; }
-.copilot-mcp-field input:focus, .copilot-mcp-field textarea:focus { border-color: var(--tint); }
+.copilot-mcp-field input:focus, .copilot-mcp-field textarea:focus, .copilot-mcp-field select:focus { border-color: var(--tint); }
 .copilot-mcp-header-section { display: grid; gap: 7px; }
 .copilot-mcp-header-label { color: var(--sub); font-size: 11px; font-weight: 650; }
 .copilot-mcp-header-list { display: grid; gap: 7px; }
@@ -376,6 +378,9 @@ textarea.copilot-interaction-text { min-height: 80px; resize: vertical; }
 .copilot-mcp-warning { color: var(--sub); font-size: 10px; line-height: 1.45; }
 .copilot-mcp-save { min-height: 40px; border: 0; border-radius: 11px; background: var(--tint); color: #fff; font-size: 12px; font-weight: 750; }
 .copilot-mcp-save:disabled { opacity: .5; }
+.copilot-mcp-oauth-actions { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--sep); border-radius: 14px; background: var(--card); }
+.copilot-mcp-oauth-refresh { min-height: 36px; border: 1px solid var(--sep); border-radius: 10px; background: var(--bg); color: var(--text); font-size: 11px; font-weight: 650; }
+.copilot-mcp-oauth-link { display: block; padding: 12px; border-radius: 10px; background: var(--tint); color: #fff; font-size: 12px; font-weight: 700; text-align: center; }
 .copilot-mcp-list { display: grid; gap: 8px; }
 .copilot-mcp-empty { padding: 18px; border: 1px dashed var(--sep); border-radius: 14px; color: var(--sub); text-align: center; font-size: 12px; }
 .copilot-mcp-add-connector, .copilot-mcp-connector { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 0 13px; border: 1px solid var(--sep); border-radius: 12px; background: var(--card); text-align: left; }
@@ -536,6 +541,7 @@ textarea.copilot-interaction-text { min-height: 80px; resize: vertical; }
 .copilot-mention-list { position: absolute; z-index: 40; right: 0; bottom: calc(100% + 8px); left: 0; max-height: min(260px, 45dvh); overflow: auto; padding: 5px; border: 1px solid var(--sep); border-radius: 14px; background: var(--sheet); box-shadow: 0 10px 32px rgba(0,0,0,.2); }
 .copilot-mention-option { display: flex; flex-direction: column; gap: 4px; width: 100%; min-height: 54px; padding: 8px 10px; border-radius: 10px; color: var(--text); text-align: left; }
 .copilot-mention-option.active, .copilot-mention-option:hover { background: var(--fill); }
+.copilot-mention-option:disabled { opacity: .5; cursor: not-allowed; }
 .copilot-mention-option-title { display: flex; align-items: center; gap: 8px; font: 12px/1.35 var(--mono); }
 .copilot-mention-option-title .ms { color: var(--tint); font-size: 17px; }
 .copilot-mention-option small { padding-left: 25px; color: var(--sub); font-size: 10px; }

@@ -6,12 +6,23 @@ const { HttpError } = require('../lib/errors');
 const registerCopilotMcpRoutes = require('./routes/mcp');
 const {
   createMcpPermissionHandler,
+  createMcpOAuthSession,
   discoverMcpTools,
   publicMcpServer,
   redactMcpError,
+  redactMcpOAuthError,
   sanitizeMcpArgs,
   validateMcpServer
 } = require('./mcp');
+
+test('redacts OAuth callback secrets from SDK errors', () => {
+  const message = redactMcpOAuthError(new Error(
+    'callback https://panel.example/copilot/mcp/oauth/callback?code=private-code&state=private-state and access_token=private-token'
+  ));
+  assert.equal(message.includes('private-code'), false);
+  assert.equal(message.includes('private-state'), false);
+  assert.equal(message.includes('private-token'), false);
+});
 
 test('validates remote MCP endpoints and headers', () => {
   const config = validateMcpServer({
@@ -21,6 +32,10 @@ test('validates remote MCP endpoints and headers', () => {
   }, HttpError);
   assert.equal(config.url, 'https://mcp.example/api/mcp');
   assert.deepEqual(config.headers, { Authorization: 'Bearer secret' });
+  assert.equal(config.authType, 'headers');
+  assert.equal(validateMcpServer({
+    name: 'oauth-server', url: 'https://mcp.example/mcp', authType: 'oauth'
+  }, HttpError).authType, 'oauth');
   const unusualHeader = validateMcpServer({
     name: 'headers',
     url: 'https://mcp.example/mcp',
@@ -194,6 +209,18 @@ test('discovers tools using a temporary remote MCP session', async () => {
   assert.equal(deleted, true);
 });
 
+test('OAuth MCP session uses persistent SDK token storage', async () => {
+  let config;
+  const session = {};
+  const result = await createMcpOAuthSession({
+    async createSession(value) { config = value; return session; }
+  }, { name: 'docs', url: 'https://mcp.example/mcp', headers: {}, authType: 'oauth' });
+  assert.equal(result.session, session);
+  assert.match(result.sessionId, /^vpsacc-mcp-oauth-/);
+  assert.equal(config.mcpOAuthTokenStorage, 'persistent');
+  assert.equal(config.mcpServers.docs.type, 'http');
+});
+
 test('MCP routes save secrets privately and expose per-tool policy controls', async () => {
   const routes = new Map();
   const app = {
@@ -315,6 +342,135 @@ test('MCP routes save secrets privately and expose per-tool policy controls', as
   }, response()));
   assert.equal(configChangesStarted, 6);
   assert.equal(activeConfigChanges, 0);
+});
+
+test('OAuth MCP callback completes the SDK flow and discovers tools without exposing tokens', async () => {
+  const routes = new Map();
+  const app = {
+    get: (path, handler) => routes.set('GET ' + path, handler),
+    post: (path, handler) => routes.set('POST ' + path, handler),
+    put: (path, handler) => routes.set('PUT ' + path, handler),
+    delete: (path, handler) => routes.set('DELETE ' + path, handler)
+  };
+  const store = { chats: [], mcpServers: [], settings: { approvalMode: 'manual' } };
+  const completed = [];
+  let invalidated = 0;
+  let persisted = 0;
+  let oauthSessionDisconnected = false;
+  let oauthSessionDeleted = false;
+  const copilot = {
+    async createSession(config) {
+      if (config.sessionId.startsWith('vpsacc-mcp-oauth-')) {
+        assert.equal(config.mcpOAuthTokenStorage, 'persistent');
+        return {
+          rpc: {
+            mcp: {
+              oauth: {
+                async login(args) {
+                  assert.equal(args.redirectUri, 'https://panel.example/copilot/mcp/oauth/callback');
+                  return {
+                    authorizationUrl: 'https://auth.example/authorize?code_challenge=abc',
+                    authorizationId: 'oauth-state-opaque'
+                  };
+                },
+                async complete(args) { completed.push(args); }
+              }
+            }
+          },
+          async disconnect() { oauthSessionDisconnected = true; }
+        };
+      }
+      return {
+        rpc: {
+          tools: { initializeAndValidate: async () => ({}) },
+          mcp: { listTools: async () => ({ tools: [{
+            name: 'search', description: 'Find documentation', annotations: { readOnlyHint: true }
+          }] }) }
+        },
+        async disconnect() {}
+      };
+    },
+    async deleteSession(sessionId) {
+      if (sessionId.startsWith('vpsacc-mcp-oauth-')) oauthSessionDeleted = true;
+    }
+  };
+  registerCopilotMcpRoutes(app, {
+    wrap: handler => handler,
+    HttpError,
+    store,
+    saveStore() { persisted++; },
+    requireAuthenticatedClient: async () => copilot,
+    beginSessionConfigChange: () => () => {},
+    invalidateSessions: async () => { invalidated++; }
+  });
+  const response = () => ({
+    statusCode: 200,
+    headers: {},
+    status(code) { this.statusCode = code; return this; },
+    set(name, value) { this.headers[name] = value; return this; },
+    type(value) { this.contentType = value; return this; },
+    json(value) { this.body = value; return this; },
+    send(value) { this.body = value; return this; }
+  });
+  const added = response();
+  await routes.get('POST /api/copilot/mcp/servers')({
+    body: { name: 'docs', url: 'https://mcp.example/mcp', authType: 'oauth' }
+  }, added);
+  assert.equal(added.body.authorizationRequired, true);
+  assert.equal(store.mcpServers[0].status, 'authorization_required');
+
+  await assert.rejects(routes.get('POST /api/copilot/mcp/servers/:name/oauth/start')({
+    params: { name: 'docs' },
+    headers: { origin: 'http://panel.example' },
+    get(name) { return this.headers[name]; }
+  }, response()));
+  assert.equal(store.mcpServers[0].status, 'authorization_required');
+
+  const started = response();
+  await routes.get('POST /api/copilot/mcp/servers/:name/oauth/start')({
+    params: { name: 'docs' },
+    headers: { origin: 'https://panel.example' },
+    get(name) { return this.headers[name]; }
+  }, started);
+  assert.equal(started.body.authorizationUrl, 'https://auth.example/authorize?code_challenge=abc');
+  assert.equal(store.mcpServers[0].status, 'authorizing');
+  await assert.rejects(routes.get('POST /api/copilot/mcp/servers/:name/oauth/start')({
+    params: { name: 'docs' },
+    headers: { origin: 'https://panel.example' },
+    get(name) { return this.headers[name]; }
+  }, response()));
+  await assert.rejects(routes.get('DELETE /api/copilot/mcp/servers/:name')({
+    params: { name: 'docs' }
+  }, response()));
+  assert.equal(store.mcpServers.length, 1);
+
+  const callback = response();
+  await routes.get('GET /copilot/mcp/oauth/callback')({
+    query: { state: 'oauth-state-opaque' },
+    originalUrl: '/copilot/mcp/oauth/callback?code=auth-code&state=oauth-state-opaque'
+  }, callback);
+  assert.equal(callback.statusCode, 200);
+  assert.match(callback.body, /login OAuth berhasil/);
+  assert.deepEqual(completed, [{
+    authorizationId: 'oauth-state-opaque',
+    callbackUrl: 'https://panel.example/copilot/mcp/oauth/callback?code=auth-code&state=oauth-state-opaque'
+  }]);
+  assert.equal(store.mcpServers[0].status, 'connected');
+  assert.deepEqual(store.mcpServers[0].tools, [{
+    name: 'search', description: 'Find documentation', readOnlyHint: true, requireApproval: true
+  }]);
+  assert.equal(oauthSessionDisconnected, true);
+  assert.equal(oauthSessionDeleted, true);
+  assert.equal(invalidated, 2);
+  assert.equal(persisted, 3);
+
+  const replayedCallback = response();
+  await routes.get('GET /copilot/mcp/oauth/callback')({
+    query: { state: 'oauth-state-opaque' },
+    originalUrl: '/copilot/mcp/oauth/callback?code=replayed-code&state=oauth-state-opaque'
+  }, replayedCallback);
+  assert.equal(replayedCallback.statusCode, 400);
+  assert.equal(completed.length, 1);
 });
 
 test('allowAll mode auto-approves MCP tools without prompting', async () => {

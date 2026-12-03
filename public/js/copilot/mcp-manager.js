@@ -188,27 +188,49 @@ function renderAdd() {
   name.maxLength = 64;
   const url = textInput('url', 'https://server.example/mcp', 'URL endpoint MCP');
   url.autocomplete = 'url';
-  form.append(field('Nama konektor', name), field('URL endpoint /mcp', url));
+  const authType = document.createElement('select');
+  authType.setAttribute('aria-label', 'Metode autentikasi');
+  authType.append(new Option('Header autentikasi', 'headers'), new Option('OAuth MCP', 'oauth'));
+  form.append(field('Nama konektor', name), field('URL endpoint /mcp', url), field('Metode autentikasi', authType));
   const headers = headerEditor([], false);
   form.append(headers.section);
-  form.append(h('div', 'copilot-mcp-warning',
-    'Server akan diuji saat disimpan. Header disimpan privat di server; nilai rahasia tidak dikirim kembali pada daftar konektor. Izin otomatis hanya berlaku jika runtime secara eksplisit menandai panggilan sebagai read-only.'));
+  const authHint = h('div', 'copilot-mcp-warning');
+  const updateAuthHint = () => {
+    headers.section.classList.toggle('hidden', authType.value === 'oauth');
+    authHint.textContent = authType.value === 'oauth'
+      ? 'Login OAuth MCP dibuka di tab baru. Server OAuth harus mendukung dynamic client registration; token disimpan oleh runtime Copilot di secure token storage.'
+      : 'Server akan diuji saat disimpan. Header disimpan privat di server; nilai rahasia tidak dikirim kembali pada daftar konektor.';
+  };
+  authType.addEventListener('change', updateAuthHint);
+  updateAuthHint();
+  form.append(authHint, h('div', 'copilot-mcp-warning',
+    'Izin otomatis hanya berlaku jika runtime secara eksplisit menandai panggilan sebagai read-only.'));
   const save = h('button', 'copilot-mcp-save', 'Hubungkan dan simpan');
   save.type = 'button';
   save.onclick = async () => {
-    const values = collectHeaders(headers.form);
+    const values = authType.value === 'oauth' ? { headers: {} } : collectHeaders(headers.form);
     if (!values) return;
+    const popup = authType.value === 'oauth' ? window.open('about:blank', '_blank') : null;
+    if (popup) popup.opener = null;
     save.disabled = true;
     save.textContent = 'Menyambungkan…';
     try {
-      await options.api('POST', '/copilot/mcp/servers', {
+      const result = await options.api('POST', '/copilot/mcp/servers', {
         name: name.value,
         url: url.value,
-        headers: values.headers
+        headers: values.headers,
+        authType: authType.value
       });
+      if (result.authorizationRequired) {
+        manager.selectedName = result.server.name;
+        await loadServers();
+        await startOAuth(result.server.name, popup);
+        return;
+      }
       await loadServers();
       options.toast('Konektor MCP tersambung dan disimpan');
     } catch (error) {
+      if (popup && !popup.closed) popup.close();
       options.toast(error.message || 'Konektor MCP gagal ditambahkan', 'err');
     } finally {
       save.disabled = false;
@@ -230,10 +252,24 @@ function renderDetail(server) {
   url.value = server.url;
   url.autocomplete = 'url';
   form.append(field('URL endpoint /mcp', url));
+  const authType = document.createElement('select');
+  authType.setAttribute('aria-label', 'Metode autentikasi');
+  authType.append(new Option('Header autentikasi', 'headers'), new Option('OAuth MCP', 'oauth'));
+  authType.value = server.authType || 'headers';
+  form.append(field('Metode autentikasi', authType));
   const headers = headerEditor(server.headerNames || [], true);
   form.append(headers.section);
-  form.append(h('div', 'copilot-mcp-warning',
-    'Nilai tersimpan tidak pernah ditampilkan. Kosongkan untuk mempertahankannya, isi nilai baru untuk mengganti, atau pilih Hapus untuk menghapus header. Perubahan koneksi akan menemukan ulang tools; kebijakan tools yang tetap tersedia dipertahankan.'));
+  const authHint = h('div', 'copilot-mcp-warning');
+  const updateAuthFields = () => {
+    headers.section.classList.toggle('hidden', authType.value === 'oauth');
+    authHint.textContent = authType.value === 'oauth'
+      ? 'Login OAuth MCP memakai secure token storage runtime Copilot. Server harus mendukung dynamic client registration.'
+      : 'Nilai tersimpan tidak pernah ditampilkan. Kosongkan untuk mempertahankannya, isi nilai baru untuk mengganti, atau pilih Hapus untuk menghapus header.';
+  };
+  authType.addEventListener('change', updateAuthFields);
+  updateAuthFields();
+  form.append(authHint, h('div', 'copilot-mcp-warning',
+    'Perubahan koneksi akan menemukan ulang tools; kebijakan tools yang tetap tersedia dipertahankan.'));
   const save = h('button', 'copilot-mcp-save', 'Simpan dan temukan ulang tools');
   save.type = 'button';
   save.onclick = async () => {
@@ -244,6 +280,7 @@ function renderDetail(server) {
     try {
       await options.api('PUT', '/copilot/mcp/servers/' + encodeURIComponent(server.name), {
         url: url.value,
+        authType: authType.value,
         ...values
       });
       await loadServers();
@@ -257,6 +294,26 @@ function renderDetail(server) {
   };
   form.append(save);
   content.append(form);
+  if (server.authType === 'oauth') {
+    const oauth = h('div', 'copilot-mcp-oauth-actions');
+    oauth.append(h('div', 'copilot-mcp-warning',
+      'Status OAuth: ' + (server.status || 'unknown') +
+      (server.lastError ? ' · ' + server.lastError : '')));
+    const login = h('button', 'copilot-mcp-save', 'Login dengan OAuth');
+    login.type = 'button';
+    login.onclick = () => {
+      const popup = window.open('about:blank', '_blank');
+      if (popup) popup.opener = null;
+      startOAuth(server.name, popup).catch(error =>
+        options.toast(error.message || 'Login OAuth gagal', 'err'));
+    };
+    const refresh = h('button', 'copilot-mcp-oauth-refresh', 'Perbarui status');
+    refresh.type = 'button';
+    refresh.onclick = () => loadServers().catch(error =>
+      options.toast(error.message || 'Status konektor gagal dimuat', 'err'));
+    oauth.append(login, refresh);
+    content.append(oauth);
+  }
 
   const tools = h('section', 'copilot-mcp-tools');
   const toolsHeading = h('div', 'copilot-mcp-tools-heading');
@@ -293,6 +350,31 @@ function renderDetail(server) {
   remove.onclick = () => removeServer(server.name);
   content.append(remove);
   manager.content.replaceChildren(content);
+}
+
+async function startOAuth(name, popup) {
+  try {
+    const result = await options.api('POST',
+      '/copilot/mcp/servers/' + encodeURIComponent(name) + '/oauth/start', {});
+    if (result.authorizationUrl) {
+      if (popup && !popup.closed) popup.location.href = result.authorizationUrl;
+      else {
+        const link = h('a', 'copilot-mcp-oauth-link', 'Buka halaman authorization OAuth');
+        link.href = result.authorizationUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        manager.content.append(link);
+        options.toast('Popup diblokir; gunakan tombol authorization di panel', 'err');
+      }
+    } else {
+      if (popup && !popup.closed) popup.close();
+      await loadServers();
+      options.toast('Konektor MCP terautentikasi');
+    }
+  } catch (error) {
+    if (popup && !popup.closed) popup.close();
+    throw error;
+  }
 }
 
 async function updateToolPolicy(server, tool, button) {

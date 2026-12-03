@@ -61,6 +61,19 @@ test('stores text files physically, preserves duplicate names, and lists by chat
   assert.equal(await fs.stat(path.join(rootDir, 'text')).then(stat => stat.isDirectory()), true);
 });
 
+test('accepts UTF-8 dotfiles as text attachments', async t => {
+  const { store } = await createStore(t);
+  assert.deepEqual(store.getFileType('.env'), { category: 'text', mimeType: 'text/plain' });
+  assert.deepEqual(store.getFileType('.env.local'), { category: 'text', mimeType: 'text/plain' });
+
+  const env = await store.add(CHAT, '.env', Readable.from(['PORT=3000\n']));
+  const local = await store.add(CHAT, '.env.local', Readable.from(['MODE=development\n']));
+  assert.equal(env.category, 'text');
+  assert.equal(local.category, 'text');
+  assert.equal(JSON.parse(await store.readText(env.id)).content, 'PORT=3000\n');
+  await assert.rejects(store.add(CHAT, '.secret', Readable.from([Buffer.from([0, 1, 2])])), /binary/);
+});
+
 test('keeps only the six newest images and two newest videos per account', async t => {
   const { store } = await createStore(t);
   const images = [];

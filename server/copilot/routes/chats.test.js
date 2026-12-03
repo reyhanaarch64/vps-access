@@ -26,6 +26,7 @@ function createRouteHarness(chat, options = {}) {
     wrap: handler => handler,
     HttpError,
     guard: options.guard || (async value => value),
+    scope: options.scope || path.sep,
     MAX_PROMPT: 12000,
     MAX_FILE: 1024 * 1024,
     path,
@@ -176,6 +177,144 @@ test('Copilot file upload endpoint streams one multipart file into private stora
   assert.equal(response.statusCode, 201);
   assert.deepEqual(stored, { chatId: chat.id, name: 'note.txt', content: 'hello' });
   assert.equal(response.value.file.id, 'f'.repeat(32));
+});
+
+test('file mention autocomplete is limited to scoped regular files', async t => {
+  const root = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'copilot-mention-'));
+  const outsideRoot = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'copilot-mention-outside-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.after(() => fs.rm(outsideRoot, { recursive: true, force: true }));
+  const directory = path.join(root, 'docs');
+  await fs.mkdir(path.join(directory, 'subfolder'), { recursive: true });
+  await fs.mkdir(path.join(directory, 'my docs'));
+  await fs.writeFile(path.join(directory, 'report.txt'), 'report');
+  await fs.writeFile(path.join(directory, '.env'), 'PORT=3000\n');
+  await fs.writeFile(path.join(directory, 'my docs', 'report one.txt'), 'report');
+  const outside = path.join(outsideRoot, 'outside.txt');
+  await fs.writeFile(outside, 'outside');
+  await fs.symlink(outside, path.join(directory, 'report-link.txt'));
+  const routes = createRouteHarness({ id: 'm'.repeat(24) }, {
+    scope: root,
+    guard: async value => {
+      const real = path.resolve(value);
+      if (real !== root && !real.startsWith(root + path.sep)) throw new HttpError(403, 'di luar scope');
+      return real;
+    },
+    fileStore: {
+      getFileType(name) {
+        return path.extname(name) === '.txt' || name.startsWith('.')
+          ? { category: 'text', mimeType: 'text/plain' }
+          : null;
+      }
+    }
+  });
+  let result;
+  await routes.get('GET /api/copilot/file-suggestions')({
+    query: { q: 'docs/rep' }
+  }, { json(value) { result = value; } });
+
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].name, 'report.txt');
+  assert.equal(result.items[0].type, 'file');
+  assert.equal(result.items[0].attachable, true);
+
+  await routes.get('GET /api/copilot/file-suggestions')({
+    query: { q: 'docs/my docs/re' }
+  }, { json(value) { result = value; } });
+  assert.equal(result.items[0].name, 'report one.txt');
+
+  await routes.get('GET /api/copilot/file-suggestions')({
+    query: { q: 'docs/.env' }
+  }, { json(value) { result = value; } });
+  assert.equal(result.items[0].name, '.env');
+  assert.equal(result.items[0].category, 'text');
+  assert.equal(result.items[0].attachable, true);
+
+  await assert.rejects(routes.get('GET /api/copilot/file-suggestions')({
+    query: { q: outside }
+  }, { json() {} }), error => error.status === 403);
+});
+
+test('file mentions are revalidated, copied privately, and stored without source paths', async t => {
+  const root = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'copilot-mention-send-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sourcePath = path.join(root, 'note.txt');
+  await fs.writeFile(sourcePath, 'hello from filesystem');
+  const stat = await fs.stat(sourcePath);
+  const chat = {
+    id: 'n'.repeat(24), title: 'Existing chat', titleSet: true,
+    messages: [], activities: [], running: false
+  };
+  const stored = {
+    id: 'e'.repeat(32), chatId: chat.id, originalName: 'note.txt',
+    category: 'text', mimeType: 'text/plain', size: stat.size, available: true
+  };
+  let storedPath = null;
+  let importedContent = '';
+  let sentPayload;
+  const fileStore = {
+    getFileType(name) {
+      return path.extname(name) === '.txt' ? { category: 'text', mimeType: 'text/plain' } : null;
+    },
+    async add(chatId, name, stream) {
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      importedContent = Buffer.concat(chunks).toString('utf8');
+      assert.equal(chatId, chat.id);
+      assert.equal(name, 'note.txt');
+      storedPath = { ...stored, path: '/copilot/files/text/' + stored.id + '.txt' };
+      return stored;
+    },
+    async getPath(id) { return id === stored.id ? storedPath : null; },
+    get(id) { return id === stored.id ? stored : null; }
+  };
+  const routes = createRouteHarness(chat, {
+    scope: root,
+    guard: async value => {
+      const real = await fs.realpath(value);
+      if (real !== root && !real.startsWith(root + path.sep)) throw new HttpError(403, 'di luar scope');
+      return real;
+    },
+    fileStore,
+    session: { async send(payload) { sentPayload = payload; } }
+  });
+  const response = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.value = value; return this; }
+  };
+  await routes.get('POST /api/copilot/chats/:id/messages')({
+    params: { id: chat.id },
+    body: {
+      message: 'tolong cek file ini',
+      fileIds: [],
+      fileMentions: [{ path: sourcePath, size: stat.size, modified: stat.mtimeMs }]
+    }
+  }, response);
+
+  assert.equal(response.statusCode, 202);
+  assert.equal(importedContent, 'hello from filesystem');
+  assert.equal(sentPayload.attachments[0].path, storedPath.path);
+  assert.equal(chat.messages[0].files[0].source, 'mention');
+  assert.equal(JSON.stringify(chat.messages).includes(sourcePath), false);
+  chat.running = false;
+  chat.events = [];
+  let publicChat;
+  await routes.get('GET /api/copilot/chats/:id')({
+    params: { id: chat.id }
+  }, { json(value) { publicChat = value; } });
+  assert.equal(publicChat.messages[0].files[0].source, 'mention');
+  assert.equal(JSON.stringify(publicChat).includes(sourcePath), false);
+
+  await fs.writeFile(sourcePath, 'changed');
+  await assert.rejects(routes.get('POST /api/copilot/chats/:id/messages')({
+    params: { id: chat.id },
+    body: {
+      message: 'kirim ulang',
+      fileIds: [],
+      fileMentions: [{ path: sourcePath, size: stat.size, modified: stat.mtimeMs }]
+    }
+  }, response), error => error.status === 409);
 });
 
 test('video stream tickets allow authenticated browser playback without buffering the whole file', async () => {

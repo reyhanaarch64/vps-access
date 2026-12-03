@@ -79,9 +79,16 @@ const MIME_BY_EXTENSION = new Map([
 ]);
 const CATEGORY_DIRS = ['images', 'videos', 'text', 'documents', 'archives'];
 
+function typeForName(name) {
+  const basename = path.basename(String(name || ''));
+  const extension = path.extname(basename).toLowerCase();
+  return MIME_BY_EXTENSION.get(extension) ||
+    (basename.startsWith('.') && basename.length > 1 ? ['text', 'text/plain'] : null);
+}
+
 function detectType(name, header) {
   const extension = path.extname(name).toLowerCase();
-  const type = MIME_BY_EXTENSION.get(extension);
+  const type = typeForName(name);
   if (!type) throw new Error('jenis file tidak didukung');
 
   const startsWith = (...bytes) => bytes.every((byte, index) => header[index] === byte);
@@ -125,6 +132,11 @@ function detectType(name, header) {
     }
   }
   return { category: type[0], mimeType: type[1], extension };
+}
+
+function getFileType(name) {
+  const type = typeForName(name);
+  return type ? { category: type[0], mimeType: type[1] } : null;
 }
 
 async function validateTextFile(filePath) {
@@ -460,7 +472,7 @@ function createCopilotFileStore({ rootDir, fsp: fileSystem = fsp, path: pathModu
     }
   }
 
-  return { add, get, getPath, list, remove, readText, extractArchive };
+  return { add, get, getPath, list, remove, readText, extractArchive, getFileType };
 }
 
 module.exports = {
